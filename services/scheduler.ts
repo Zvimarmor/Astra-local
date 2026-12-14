@@ -53,9 +53,11 @@ const { reconcileGoogleTasks } = require(path.join(DIST, 'google-tasks.js'));
 const { checkWhatsAppHealth } = require(path.join(DIST, 'channel-health.js'));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { sendOutOfBandAlert } = require(path.join(DIST, 'alert.js'));
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { sendTelegramText } = require(path.join(DIST, 'telegram-send.js'));
 // Relink WhatsApp from the phone: login QR delivered to Telegram (tools/whatsapp-relink.ts).
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { runRelinkSession, pollRelinkCommand } = require(path.join(DIST, 'whatsapp-relink.js'));
+const { runRelinkSession } = require(path.join(DIST, 'whatsapp-relink.js'));
 // Guest (non-owner) nutrition tracking — its own store, its own delivery target.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const nutritionStore = require(path.join(DIST, 'nutrition-store.js'));
@@ -157,14 +159,20 @@ async function sendWhatsApp(text: string): Promise<boolean> {
 // failures too) with the same out-of-band fallback the channel watchdog uses:
 // WhatsApp first, then Telegram + email if that didn't land.
 
-/** Send `text` to the owner; fall back to Telegram+email if WhatsApp fails. */
+/**
+ * Send `text` to the owner. WhatsApp first; if WhatsApp is down (the watchdog says so) or
+ * the send fails, Telegram ONLY. Email is reserved for the watchdog's two outage notices
+ * ("down" and "back"), so an outage no longer turns every briefing into an email
+ * (2026-12-14: each message used to go to Telegram AND email separately).
+ */
 async function notifyOwner(subject: string, text: string): Promise<{ via: string; delivered: boolean }> {
-    if (await sendWhatsApp(text)) return { via: 'whatsapp', delivered: true };
+    const knownDown = storage.getSetting(K_STATE, 'ok') === 'down';
+    if (!knownDown && await sendWhatsApp(text)) return { via: 'whatsapp', delivered: true };
 
-    console.warn(`[Scheduler] WhatsApp send failed for "${subject}" — falling back to out-of-band alert.`);
-    const res = await sendOutOfBandAlert(subject, text);
-    const carriers = [res.telegram ? 'telegram' : null, res.email ? 'email' : null].filter(Boolean).join('+');
-    return { via: carriers || 'none', delivered: res.delivered };
+    if (!knownDown) console.warn(`[Scheduler] WhatsApp send failed for "${subject}" — sending on Telegram instead.`);
+    const ok = await sendTelegramText(text);
+    if (!ok) console.error(`[Scheduler] "${subject}": Telegram send failed too — not delivered.`);
+    return { via: ok ? 'telegram' : 'none', delivered: ok };
 }
 
 /**
@@ -694,9 +702,9 @@ async function runWatchdog(): Promise<void> {
             storage.setSetting(K_STATE, 'ok');
             await tryAlert(
                 '✅ Astra: WhatsApp is back',
-                `Astra's WhatsApp channel is linked and running again.\n\n` +
-                `Was down for roughly ${humanDuration(downMs)}.\n` +
-                `Proactive briefings resume on the normal schedule.`,
+                `✅ החיבור של אסטרה לוואטסאפ חזר.\n\n` +
+                `הוא היה מנותק כ-${humanDuration(downMs)}. מעכשיו ההודעות חוזרות לוואטסאפ ` +
+                `(אפשר להמשיך לכתוב לי גם כאן בטלגרם).`,
             );
         }
         return;
@@ -733,20 +741,20 @@ async function runWatchdog(): Promise<void> {
     // — but not before WD_RETRY_MS, so a broken carrier isn't hammered.
     if (now - num(K_LAST_TRY) < WD_RETRY_MS && num(K_LAST_TRY) > 0) return;
 
+    const loggedOut = !h.probeError && !h.linked;
     const delivered = await tryAlert(
         '⚠️ Astra: WhatsApp channel is DOWN',
-        `Astra can't reach you on WhatsApp — proactive briefings are NOT being delivered.\n\n` +
-        `Down for: ${downFor} (first failed probe ${new Date(downSince).toLocaleString('en-GB', { timeZone: TZ })})\n` +
-        `Details: ${detail}\n\n` +
-        (!h.probeError && !h.linked
-            ? `Fix: a login QR is being sent to this Telegram chat — scan it on Astra's phone ` +
-              `(WhatsApp → Linked Devices → Link a Device). Send /qr here for a fresh one.\n` +
-              `Fallback on the Mac Mini:\n`
-            : `Fix — on the Mac Mini, run and scan the QR:\n`) +
-        `  openclaw channels login --channel whatsapp --account default\n\n` +
-        `Verify with:\n  openclaw channels status --json\n\n` +
-        `You will NOT get another email about this outage; the next one comes only ` +
-        `when WhatsApp recovers.`,
+        `⚠️ אסטרה התנתקה מוואטסאפ.\n\n` +
+        `מנותקת מאז: ${new Date(downSince).toLocaleString('he-IL', { timeZone: TZ })} (${downFor})\n` +
+        `פרטים: ${detail}\n\n` +
+        `בינתיים: כתוב לי בטלגרם (@Astra_beta_bot), אני עונה משם. התדריכים וההתראות יגיעו לטלגרם בלבד.\n\n` +
+        (loggedOut
+            ? `איך מחברים מחדש: קוד QR נשלח עכשיו לצ'אט בטלגרם. סורקים אותו מהטלפון של אסטרה: ` +
+              `וואטסאפ ← הגדרות ← מכשירים מקושרים ← קישור מכשיר. הקוד מתחלף כל כמה שניות ומתעדכן לבד; ` +
+              `אם הוא פג, כתוב לי בטלגרם "שלחי QR".\n` +
+              `גיבוי, מה-Mac: openclaw channels login --channel whatsapp --account default`
+            : `החיבור עדיין רשום אבל לא פעיל; בדרך כלל הוא חוזר לבד. אם לא, הפעל מחדש את ה-gateway: openclaw gateway restart`) +
+        `\n\nזו ההודעה היחידה על הניתוק. תקבל עוד אחת כשהחיבור יחזור.`,
     );
     if (delivered) {
         storage.setSetting(K_STATE, 'down');
@@ -760,10 +768,10 @@ async function runWatchdog(): Promise<void> {
 
 // ─── Relink by QR on Telegram ─────────────────────────────────────────
 // When WhatsApp is logged out (not merely reconnecting), the login QR is sent to the
-// owner's Telegram chat and kept fresh in place; "/qr" there asks for a new one. A QR
+// owner's Telegram chat and kept fresh in place; asking Astra there ("שלחי QR") gets a new
+// one (see handleRelinkRequest). A QR
 // login stops the WhatsApp channel first, so every start re-checks linked=false.
 
-const K_TG_OFFSET = 'relink.telegram_offset';
 let relinking = false;
 
 async function startRelink(reason: string): Promise<void> {
@@ -782,13 +790,20 @@ async function startRelink(reason: string): Promise<void> {
         .finally(() => { relinking = false; });
 }
 
-/** While WhatsApp is down, look for "/qr" from the owner on Telegram. */
-async function pollRelinkRequests(): Promise<void> {
-    if (storage.getSetting(K_STATE, 'ok') !== 'down' || relinking) return;
-    const offset = parseInt(storage.getSetting(K_TG_OFFSET, '0'), 10) || 0;
-    const { requested, nextOffset } = await pollRelinkCommand(offset);
-    if (nextOffset !== offset) storage.setSetting(K_TG_OFFSET, String(nextOffset));
-    if (requested) await startRelink('/qr from Telegram');
+/**
+ * While WhatsApp is down, a new QR can be requested from the chat (on Telegram, since
+ * WhatsApp is the thing that's down): assistant_utils action="whatsapp_qr" sets
+ * relink.requested_at and this picks it up on the next tick. The scheduler no longer polls
+ * the bot itself: OpenClaw's Telegram channel owns getUpdates, and two pollers conflict.
+ */
+const K_RELINK_REQUEST = 'relink.requested_at';
+async function handleRelinkRequest(): Promise<void> {
+    const requested = num(K_RELINK_REQUEST);
+    if (!requested) return;
+    storage.setSetting(K_RELINK_REQUEST, '0');
+    if (storage.getSetting(K_STATE, 'ok') !== 'down') return;
+    if (Date.now() - requested > 10 * 60 * 1000) return; // stale request
+    await startRelink('requested from chat');
 }
 
 // ─── Main tick ────────────────────────────────────────────────────────
@@ -870,7 +885,7 @@ async function tick(): Promise<void> {
         if (WD_ENABLED) {
             try {
                 await runWatchdog();
-                await pollRelinkRequests();
+                await handleRelinkRequest();
             } catch (err: any) {
                 console.error('[Watchdog] unexpected error —', String(err?.message || err).slice(0, 200));
             }

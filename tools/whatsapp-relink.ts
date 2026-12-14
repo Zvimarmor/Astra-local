@@ -13,7 +13,8 @@ import { config } from './config';
  *
  * SAFETY
  * - Scanning the QR gives control of Astra's WhatsApp account, so it goes ONLY to
- *   config.telegram.ownerChatId, and `/qr` is accepted only from that chat.
+ *   config.telegram.ownerChatId. A new one is requested from the chat
+ *   (assistant_utils whatsapp_qr), and OpenClaw's Telegram channel accepts only the owner.
  * - `web.login.start` stops the WhatsApp channel before it starts, so it must never run
  *   while WhatsApp is linked. The scheduler only calls this after its health probe says
  *   linked=false, and `force` is never passed: on a linked account the gateway answers
@@ -108,7 +109,8 @@ export async function replaceQr(messageId: number, dataUrl: string, caption: str
 const QR_CAPTION = (n: number) =>
     `🔗 Astra WhatsApp got logged out. Relink:\n` +
     `On Astra's phone (the dedicated number): WhatsApp → Settings → Linked Devices → Link a Device, then scan.\n` +
-    `The code refreshes about every 20s; this image updates itself (#${n}).`;
+    `The code refreshes about every 20s; this image updates itself (#${n}).\n` +
+    `Meanwhile you can talk to Astra right here in Telegram.`;
 
 // ─── The relink session ───────────────────────────────────────────────
 
@@ -130,7 +132,7 @@ export async function runRelinkSession(): Promise<RelinkOutcome> {
     if (!start.ok || !startRes.qrDataUrl) {
         const msg = String(startRes.message || start.error || 'no QR returned');
         if (/already linked/i.test(msg)) return 'already_linked';
-        await sendRelinkText(`⚠️ Couldn't get a WhatsApp login QR: ${msg.slice(0, 200)}\nSend /qr to try again.`);
+        await sendRelinkText(`⚠️ Couldn't get a WhatsApp login QR: ${msg.slice(0, 200)}\nWrite "שלחי QR" here to try again.`);
         return 'failed';
     }
 
@@ -158,26 +160,9 @@ export async function runRelinkSession(): Promise<RelinkOutcome> {
         const msg = String(r.message || w.error || '');
         if (/still waiting/i.test(msg)) continue;
         // Expired, failed, or the login was reset: stop and say so.
-        await sendRelinkText(`⌛ The QR is no longer valid (${msg.slice(0, 120) || 'login ended'}). Send /qr for a new one.`);
+        await sendRelinkText(`⌛ The QR is no longer valid (${msg.slice(0, 120) || 'login ended'}). Write "שלחי QR" here for a new one.`);
         return 'expired';
     }
-    await sendRelinkText('⌛ The QR expired without a scan. Send /qr for a new one.');
+    await sendRelinkText('⌛ The QR expired without a scan. Write "שלחי QR" here for a new one.');
     return 'expired';
-}
-
-/**
- * Read new Telegram messages and return true if the owner sent /qr. Only the owner's chat
- * counts. `offset` is persisted by the caller. Returns the next offset.
- */
-export async function pollRelinkCommand(offset: number): Promise<{ requested: boolean; nextOffset: number }> {
-    const updates = await tg('getUpdates', { offset, timeout: 0, allowed_updates: ['message'] });
-    if (!Array.isArray(updates)) return { requested: false, nextOffset: offset };
-    let requested = false;
-    let next = offset;
-    for (const u of updates) {
-        next = Math.max(next, Number(u.update_id) + 1);
-        const m = u.message;
-        if (m && String(m.chat?.id) === String(config.telegram.ownerChatId) && /^\/qr\b/i.test(String(m.text || '').trim())) requested = true;
-    }
-    return { requested, nextOffset: next };
 }

@@ -15,6 +15,7 @@ import { transitTools } from '../transit';
 import { tripCostTools } from '../trip-cost';
 import { isGoogleTasksEnabled } from '../google-tasks';
 import { makeHouseholdTool } from '../household-tools';
+import { getSetting, setSetting } from '../storage';
 import { makeNutritionTools, OWNER_NUTRITION_USER } from '../nutrition';
 
 // The owner's own calorie tracking: same module as the guest's, separate user id.
@@ -611,12 +612,13 @@ export const megaTools = {
             "'daily_status' (pending tasks + habits summary), " +
             "'speak' (say a reply aloud — speakers or WhatsApp voice per the current mode; needs text), " +
             "'set_voice_mode' (needs mode: speakers/whatsapp/off), 'get_voice_mode', " +
-            "'text_to_speech' (needs text, max 500 chars). " +
+            "'text_to_speech' (needs text, max 500 chars), " +
+            "'whatsapp_qr' (the user asks for a new WhatsApp login QR while WhatsApp is disconnected; the QR arrives in this Telegram chat within a minute). " +
             "For real-time info (news, weather, current events) use the native web_search tool directly, not this one.",
         parameters: {
             type: 'object',
             properties: {
-                action: { type: 'string', enum: ['help', 'current_time', 'daily_status', 'speak', 'set_voice_mode', 'get_voice_mode', 'text_to_speech'], description: 'Helper to run' },
+                action: { type: 'string', enum: ['help', 'current_time', 'daily_status', 'speak', 'set_voice_mode', 'get_voice_mode', 'text_to_speech', 'whatsapp_qr'], description: 'Helper to run' },
                 text: { type: 'string', description: 'Text to speak (for speak / text_to_speech)' },
                 mode: { type: 'string', enum: ['speakers', 'whatsapp', 'off'], description: 'Voice output mode (for set_voice_mode)' },
             },
@@ -635,7 +637,16 @@ export const megaTools = {
                 case 'set_voice_mode': return call(voiceTools as DomainMap, 'set_voice_mode', { mode: a.mode });
                 case 'get_voice_mode': return call(voiceTools as DomainMap, 'get_voice_mode', {});
                 case 'text_to_speech': return call(voiceTools as DomainMap, 'text_to_speech', { text: a.text });
-                default: return badAction(a.action, ['help', 'current_time', 'daily_status', 'speak', 'set_voice_mode', 'get_voice_mode', 'text_to_speech']);
+                case 'whatsapp_qr': {
+                    // The scheduler owns the relink (services/scheduler.ts): this only asks
+                    // for one. It runs only while the watchdog has WhatsApp marked down.
+                    if (getSetting('watchdog.whatsapp.state', 'ok') !== 'down') {
+                        return { status: 'success', message: 'WhatsApp is connected — no QR is needed.' };
+                    }
+                    setSetting('relink.requested_at', String(Date.now()));
+                    return { status: 'success', message: 'A new WhatsApp login QR is on its way to Telegram (within about a minute). Scan it from Astra\'s phone: WhatsApp → Linked Devices → Link a Device.' };
+                }
+                default: return badAction(a.action, ['help', 'current_time', 'daily_status', 'speak', 'set_voice_mode', 'get_voice_mode', 'text_to_speech', 'whatsapp_qr']);
             }
         },
     },
