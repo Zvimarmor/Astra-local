@@ -60,8 +60,11 @@ const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 /** A transcript needs at least this many letters/digits to count as speech. */
 const MIN_MEANINGFUL_CHARS = 2;
 
-/** Transcription is short by nature; capping keeps a runaway model cheap. */
-const MAX_OUTPUT_TOKENS = 2048;
+/**
+ * Caps a runaway model. 2048 cut off recordings of more than ~10 minutes, and the owner now
+ * asks for full transcripts ("תתמללי"), so the cap allows ~40 minutes of speech.
+ */
+const MAX_OUTPUT_TOKENS = 8192;
 
 export type TranscriptionResult =
     | { status: 'ok'; text: string }
