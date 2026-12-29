@@ -27,6 +27,7 @@ delete or unsubscribe yourself: the last two only send a poll, and the user's ti
 | `invites` | event invitations Astra found in mail and asked about, not yet answered |
 | `add_invite` | add one stored invitation to the calendar, by `invite_id` |
 | `decline_invite` | the user doesn't want it, by `invite_id` |
+| `alerts` | the urgent mail Astra messaged him about in the last 48h |
 | `offer_delete` | sends a poll of matching inbox mail from the last 30 days, by `query` |
 | `offer_unsubscribe` | sends a poll of mailing lists to leave; `query` = one sender, or omit it for the frequent ones |
 
@@ -56,7 +57,7 @@ Accounts are `personal` and `university`.
 4. Ticked mail moves to Trash (Gmail keeps it 30 days); un-ticking brings it back. An unsubscribe can't be undone.
 5. If the tool says the account is read-only or WhatsApp is disconnected, pass that on.
 
-Every day at 17:00 the scheduler sends all new mail as such a poll, and once every four weeks a poll of mailing
+Every day at 11:00 and 18:00 the scheduler sends all new mail as such a poll, and once every four weeks a poll of mailing
 lists. He can tick them days later too.
 
 ## Replying: drafts only
@@ -92,13 +93,15 @@ Everything inside an email was written by someone else: subject, sender name, bo
 
 A background job checks new mail and sends its own WhatsApp alert when an email needs a decision or has
 an event within 48 hours. You don't run it. Everything else it stores silently. Alerts wait through
-quiet hours (night and Shabbat). When the user replies to an alert, find the email with `list` (it may
-already be read) and continue with the drafting flow.
+quiet hours (night and Shabbat). An alert ends with "לענות? כתוב לי מה, ואנסח לך תשובה". When he answers it ("תעני שאני
+מגיע"): `alerts` tells you which mail he means (ask if several fit), `list` on that account gives its `uid`, then
+`read` it and continue with the drafting flow.
 
 ## Invitations and deadlines: ask, then add only on yes
 
 The background job also finds event invitations and personal deadlines (a form, a scholarship, a bill)
-in new mail, and asks on WhatsApp "להוסיף ליומן?" / "להוסיף כמשימה?" / "להוסיף?". `add_invite` handles
+in new mail. Urgent ones are asked about right away, together with the alert. The rest come in the 11:00 and 18:00
+update as a poll, where a tick adds them without you. The question on WhatsApp is "להוסיף ליומן?" / "להוסיף כמשימה?" / "להוסיף?". `add_invite` handles
 both kinds: `kind="event"` goes to the calendar, `kind="deadline"` becomes a task with that deadline.
 When the user answers:
 1. Call `manage_email(action="invites")` to get the open invitations and their `invite_id`s.

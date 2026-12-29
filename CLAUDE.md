@@ -111,7 +111,7 @@ the rest. Don't grow them back. `npm run test:messages` covers all of the below.
   them to `dist/habit-poll.js` inside the gateway. It must import neither `config.ts` nor `storage.ts`.
   Votes are encrypted with a secret seen only when our own poll is echoed back, so it's stored in `habit_polls`.
 
-**Polls whose ticks act (2026-12-29).** One mechanism for four polls: today's tasks (08:00), new mail (17:00),
+**Polls whose ticks act (2026-12-29).** One mechanism for five polls: today's tasks (08:00), new mail (11:00 and 18:00),
 slipping tasks → calendar (Sunday 09:00), mailing lists (every 4 weeks). `npm run test:polls`.
 - `tools/action-polls.ts` stores each option with what it refers to (`action_polls`) and sends the poll;
   `tools/habit-poll.ts` in the gateway only records votes; `services/poll-actions.ts` acts on them every 15s
@@ -122,7 +122,9 @@ slipping tasks → calendar (Sunday 09:00), mailing lists (every 4 weeks). `npm 
   DKIM-verified senders, to public addresses, without following redirects.
 - The mail report covers everything since the last one (`mail_report.since.<account>`), read mail included, using
   the triage summaries, which are therefore stored for all mail. The university mailbox is reported as text and
-  can't be deleted from until `npm run auth:gmail:huji -- --allow-delete` (scope `gmail.modify`).
+  can't be deleted from unless `npm run auth:gmail:huji -- --allow-delete` was run (scope `gmail.modify`; done here).
+- Urgent mail goes out at once, with its "add it?" question and an offer to draft a reply. Events and deadlines that
+  aren't urgent (`email_invites.urgent = 0`) wait for the mail update, as a poll (kind `invite`).
 
 ### State & config
 

@@ -60,14 +60,21 @@ const ok = (c, n, g) => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { f
     ok(storage.getPendingEmailInvites(TODAY).length === 1, 'invitation stored as pending');
     quiet = false;
     res = await t.runEmailTriagePass(deps);
-    const inviteMsg = sent.find(m => /invitation/.test(m.subj));
-    const alertMsg = sent.find(m => /urgent/.test(m.subj));
-    ok(inviteMsg && inviteMsg.text.includes('להוסיף ליומן?') && inviteMsg.text.includes('יום הולדת של דנה') && inviteMsg.text.includes('20:00'), 'invitation question sent with details', inviteMsg && inviteMsg.text);
-    ok(alertMsg && alertMsg.text.includes('מבחן הוזז') && !alertMsg.text.includes('יום הולדת'), 'urgent alert separate; invitation not repeated in it');
-    ok(res.invites === 1, 'pass reports 1 invite');
+    ok(sent.length === 1 && sent[0].text.includes('מבחן הוזז') && sent[0].text.includes('לענות?') && !sent[0].text.includes('יום הולדת'), 'urgent mail goes out, offering a reply; the birthday waits', sent);
     sent.length = 0;
     await t.runEmailTriagePass(deps);
-    ok(sent.length === 0, 'asked only once');
+    ok(sent.length === 0, 'alerted only once');
+    const waiting = storage.getPendingEmailInvites(TODAY);
+    ok(waiting.length === 1 && waiting[0].urgent === 0 && t.formatInviteQuestion(waiting).includes('20:00'), 'the birthday is there for the 11:00 / 18:00 update');
+    storage.markEmailInvitesAsked(waiting.map(r => r.id));
+    const urgentRow = { account: 'u', message_key: 'now', sender: 's', subject: 's', title: 'פגישת חירום', event_date: day(1), start_time: '10:00', end_time: null, location: null, urgent: true };
+    storage.recordEmailInvite(urgentRow);
+    storage.recordEmailTriage({ account: 'u', message_key: 'now', sender: 's', subject: 's', received_at: '', needs_action: 1, event_soon: 1, summary: 'זימון דחוף', proposed_action: null, event_time: null, alert_status: 'pending' });
+    res = await t.runEmailTriagePass(deps);
+    ok(res.invites === 1 && sent.length === 1 && ['זימון דחוף', 'להוסיף ליומן?', 'פגישת חירום', 'לענות?'].every(x => sent[0].text.includes(x)), 'urgent mail with an event: one message, both questions', sent);
+    ok((await emailInviteTools.list_alerts.execute()).alerts.some(a => a.summary === 'זימון דחוף'), 'chat can tell which mail he is answering');
+    sent.length = 0;
+    storage.setEmailInviteStatus(storage.getOpenEmailInvites(TODAY).find(r => r.title === 'פגישת חירום').id, 'declined');
 
     console.log('\nrepeats and Astra\'s own mail');
     const inv = (title, start, key, date = PARTY) => storage.recordEmailInvite({ account: 'u', message_key: key, sender: 's', subject: 's', title, event_date: date, start_time: start, end_time: null, location: null });

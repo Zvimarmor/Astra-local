@@ -46,6 +46,7 @@ const polls = () => s.getVotedPolls(0);
         trash: async (a, m) => { if (failWith) throw new Error(failWith); calls.push(['trash', a, m.map(x => x.key).join()]); return m.length; },
         restore: async (a, m) => { calls.push(['restore', a, m.map(x => x.key).join()]); return m.length; },
         unsubscribe: async u => { calls.push(['unsub', u]); return !u.includes('bad'); }, book: P.bookFocusSlot, unbook: P.unbookFocusSlot,
+        addInvite: async id => { calls.push(['add', id]); return { ok: true, undo: { event_id: 'e' } }; }, removeInvite: async (id, u) => { calls.push(['remove', id, u.event_id]); },
     };
     const run = async (ahead = 0) => { clock = Date.now() + ahead; msgs = []; calls = []; await runPollActions(deps); };
     const status = id => s.getTaskById(id).status;
@@ -136,6 +137,12 @@ const polls = () => s.getVotedPolls(0);
     vote(last, []); await run(20000); ok(removed[0] === 'ev1', 'un-ticking takes it off');
     cal.push(ev(T2, '09:30', '10:00')); vote(last, ['לקרוא מאמר']); await run(20000);
     ok(inserted.length === 1 && msgs[0].includes('תפוסה'), 'a slot that filled up is not double-booked', msgs);
+
+    log('\nmail update times and invitations');
+    ok(s.getSchedules().filter(x => x.job === 'email_digest').map(x => x.hour).join() === '11,18', 'mail update at 11:00 and 18:00');
+    await A.sendActionPoll('invite', 'להוסיף?', [{ label: 'הרצאה', ref: { id: 7, title: 'הרצאה' } }]); vote(last, ['הרצאה']); await run(20000);
+    ok(calls.join() === 'add,7' && msgs[0] === '✅ הוספתי: הרצאה', 'a tick adds the event', msgs); await run(30000); ok(!calls.length, 'once');
+    vote(last, []); await run(20000); ok(calls.join() === 'remove,7,e', 'un-ticking takes it back out', calls);
 
     log('\nmorning');
     const tk = (title, x = {}) => ({ id: 'T', title, priority: 'low', ...x }), base = { name: 'א', date: today, tz: 'Asia/Jerusalem', info: [], events: [], ranked: [tk('משימה')] };

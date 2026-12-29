@@ -79,6 +79,7 @@ export interface TriageDeps {
     /** Event invitations: stored, then asked about ("add it to the calendar?"). Optional so
      *  older callers keep working; without them invitations are simply not tracked. */
     recordInvite?: (row: any) => void;
+    /** All pending ones; the pass asks only about the urgent, the rest wait for the mail update. */
     getPendingInvites?: (today: string) => any[];
     markInvitesAsked?: (ids: number[]) => void;
     /** Addresses Astra sends her own alerts from (see isOwnAlert). */
@@ -304,14 +305,14 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
                 if (inv) {
                     deps.recordInvite!({
                         account: e.account, message_key: e.messageKey, sender: e.from, subject: e.subject,
-                        title: inv.title, event_date: inv.date, start_time: inv.start, end_time: inv.end, location: inv.location,
+                        urgent: c.needs_action || c.event_soon, title: inv.title, event_date: inv.date, start_time: inv.start, end_time: inv.end, location: inv.location,
                     });
                 }
                 const due = c.deadline && isUpcomingInvitation(c.deadline, today) && deps.recordInvite ? c.deadline : null;
                 if (due) {
                     // Its own key: one mail can hold both an event and a deadline.
                     deps.recordInvite!({
-                        account: e.account, message_key: `${e.messageKey}#deadline`, sender: e.from, subject: e.subject, kind: 'deadline',
+                        account: e.account, message_key: `${e.messageKey}#deadline`, sender: e.from, subject: e.subject, kind: 'deadline', urgent: c.needs_action || c.event_soon,
                         title: due.title, event_date: due.date, start_time: due.start, end_time: null, location: null,
                     });
                 }
@@ -339,32 +340,25 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
         failure = String(err?.message || err).slice(0, 200);
     }
 
-    // Flush even after a failure: what's queued is already decided.
+    // Flush even after a failure: what's queued is already decided. An urgent mail and the question
+    // about its event go out together, as one message.
     const pending = deps.getPendingAlerts();
-    if (pending.length) {
-        if (deps.quiet()) {
-            result.held = pending.length;
+    const today = deps.now().toLocaleDateString('sv-SE', { timeZone: deps.timezone });
+    const invites = deps.getPendingInvites && deps.markInvitesAsked ? deps.getPendingInvites(today).filter((r: any) => r.urgent) : [];
+    if (pending.length || invites.length) {
+        const parts = [
+            pending.length ? formatAlert(pending) : '',
+            invites.length ? formatInviteQuestion(invites) : '',
+            pending.some((r: any) => r.needs_action) ? '✍️ לענות? כתוב לי מה, ואנסח לך תשובה' : '',
+        ].filter(Boolean);
+        const sent = !deps.quiet() && (await deps.notify('Astra: urgent email', parts.join('\n\n'))).delivered;
+        if (sent) {
+            if (pending.length) deps.markAlertsSent(pending);
+            if (invites.length) deps.markInvitesAsked!(invites.map((r: any) => r.id));
+            result.alerted = pending.length;
+            result.invites = invites.length;
         } else {
-            const sent = await deps.notify('Astra: urgent email', formatAlert(pending));
-            if (sent.delivered) {
-                deps.markAlertsSent(pending);
-                result.alerted = pending.length;
-            } else {
-                result.held = pending.length;
-            }
-        }
-    }
-
-    // Invitations: ask once per invitation, outside quiet hours.
-    if (deps.getPendingInvites && deps.markInvitesAsked && !deps.quiet()) {
-        const today = deps.now().toLocaleDateString('sv-SE', { timeZone: deps.timezone });
-        const invites = deps.getPendingInvites(today);
-        if (invites.length) {
-            const sent = await deps.notify('Astra: event invitation', formatInviteQuestion(invites));
-            if (sent.delivered) {
-                deps.markInvitesAsked(invites.map((r: any) => r.id));
-                result.invites = invites.length;
-            }
+            result.held = pending.length;
         }
     }
 

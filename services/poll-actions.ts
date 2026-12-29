@@ -30,9 +30,12 @@ export interface PollActionDeps {
     unsubscribe: (url: string) => Promise<boolean>;
     book: (slot: any) => Promise<{ ok: true; event_id: string } | { ok: false; reason: string }>;
     unbook: (eventId: string) => Promise<void>;
+    /** Event from mail → calendar, deadline → task. `undo` is what removeInvite needs. */
+    addInvite: (id: number) => Promise<{ ok: boolean; undo?: any }>;
+    removeInvite: (id: number, undo: any) => Promise<void>;
 }
 
-const SETTLE_MS: Record<string, number> = { mail_delete: 60_000, unsubscribe: 60_000, focus: 15_000 };
+const SETTLE_MS: Record<string, number> = { mail_delete: 60_000, unsubscribe: 60_000, focus: 15_000, invite: 15_000 };
 const MAX_TRIES = 3;
 /** "pollId:option" → failed tries. In memory: a restart just allows a few more. */
 const tries = new Map<string, number>();
@@ -96,6 +99,19 @@ export async function runPollActions(d: PollActionDeps): Promise<void> {
                 if (applied[i].event_id) { await d.unbook(applied[i].event_id); L.push(`↩️ הורדתי מהיומן: ${clip(ref(i).title, 50)}`); }
                 return null;
             });
+        }
+        else if (poll.kind === 'invite') {
+            const added: string[] = [];
+            for (const i of on) await step(i, async () => {
+                const r = await d.addInvite(ref(i).id);
+                if (r.ok) added.push(clip(ref(i).title, 50));
+                return { undo: r.undo };
+            });
+            for (const i of off) await step(i, async () => {
+                if (applied[i].undo) { await d.removeInvite(ref(i).id, applied[i].undo); L.push(`↩️ הורדתי: ${clip(ref(i).title, 50)}`); }
+                return null;
+            });
+            if (added.length) L.push(`✅ הוספתי: ${added.join(', ')}`);
         }
         if (failed.length) {
             L.push(`⚠️ ${b('לא הצלחתי')}: ${failed.map(i => clip(ref(i).name || ref(i).title || poll.options[i].label, 40)).join(', ')}`);
