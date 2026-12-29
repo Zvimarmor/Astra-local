@@ -144,6 +144,10 @@ const polls = () => s.getVotedPolls(0);
     ok(calls.join() === 'add,7' && msgs[0] === '✅ הוספתי: הרצאה', 'a tick adds the event', msgs); await run(30000); ok(!calls.length, 'once');
     vote(last, []); await run(20000); ok(calls.join() === 'remove,7,e', 'un-ticking takes it back out', calls);
 
+    const Q = require(svc('quiet-rules.js'));
+    ok(Q.mailUpdateAllowed('shabbat', 5, 18, 18) && !Q.mailUpdateAllowed('shabbat', 5, 19, 18) && !Q.mailUpdateAllowed('shabbat', 6, 11, 11) && !Q.mailUpdateAllowed('shabbat', 6, 18, 18) && !Q.mailUpdateAllowed('night', 5, 22, 22), 'Friday 18:00 is the last mail update of the week');
+    ok(!Q.holdsUrgentMail('shabbat') && !Q.holdsUrgentMail('') && Q.holdsUrgentMail('night'), 'urgent mail goes out on Shabbat, not at night');
+
     log('\nmorning');
     const tk = (title, x = {}) => ({ id: 'T', title, priority: 'low', ...x }), base = { name: 'א', date: today, tz: 'Asia/Jerusalem', info: [], events: [], ranked: [tk('משימה')] };
     ok(!F.morningMessage({ ...base, tasksInPoll: true }).includes('משימה') && F.morningMessage(base).includes('משימה'), 'tasks are in the poll or in the text, not both');

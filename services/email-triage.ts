@@ -9,14 +9,14 @@ import { b, clip as cutLine, compose, shortDay } from './report-format';
  *   2. drop what is already in the `email_triage` table;
  *   3. classify the rest with a strict, tool-less LLM prompt, in batches;
  *   4. NO → store metadata only, silently. YES → store + queue an alert;
- *   5. outside quiet hours, send everything queued as ONE WhatsApp message.
+ *   5. outside the night (Shabbat included), send everything queued as ONE WhatsApp message.
  *
  * This is the one scheduler path with an LLM in it, which is why it fails the way it
  * does. A transient model failure records nothing, so the mail is simply retried next
  * pass. A message the model genuinely can't classify (safety block, unparseable output)
  * becomes an alert rather than a silent drop — missing an urgent mail is worse than one
- * unnecessary ping. Quiet hours HOLD alerts instead of skipping the pass, because the
- * Shabbat window is longer than the 24h fetch window and mail would otherwise age out.
+ * unnecessary ping. The night HOLDS alerts instead of skipping the pass. The other
+ * messages from here (triage is failing) wait through Shabbat as well.
  *
  * All I/O is injected (TriageDeps) so scripts/test-email-triage.js can run a full pass
  * on sample payloads without touching a mailbox or sending anything.
@@ -70,6 +70,8 @@ export interface TriageDeps {
     setSetting: (key: string, value: string) => void;
     notify: (subject: string, text: string) => Promise<{ delivered: boolean }>;
     quiet: () => boolean;
+    /** When urgent mail waits, if that differs from `quiet` (it is sent on Shabbat, not at night). */
+    holdUrgent?: () => boolean;
     now: () => Date;
     timezone: string;
     windowHours: number;
@@ -351,7 +353,7 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
             invites.length ? formatInviteQuestion(invites) : '',
             pending.some((r: any) => r.needs_action) ? '✍️ לענות? כתוב לי מה, ואנסח לך תשובה' : '',
         ].filter(Boolean);
-        const sent = !deps.quiet() && (await deps.notify('Astra: urgent email', parts.join('\n\n'))).delivered;
+        const sent = !(deps.holdUrgent || deps.quiet)() && (await deps.notify('Astra: urgent email', parts.join('\n\n'))).delivered;
         if (sent) {
             if (pending.length) deps.markAlertsSent(pending);
             if (invites.length) deps.markInvitesAsked!(invites.map((r: any) => r.id));

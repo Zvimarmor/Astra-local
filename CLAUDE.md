@@ -206,8 +206,8 @@ If the consent screen is left in "Testing" mode the refresh token dies after 7 d
 `services/email-triage.ts` runs on its own timer in the scheduler process when
 `EMAIL_TRIAGE_ENABLED=true`: every 15 min it classifies new unread mail from the last 24h and sends
 one WhatsApp alert if a mail needs a decision or has an event within 48h; anything else is stored
-in `email_triage` as metadata only. Quiet hours hold alerts rather than skipping the pass, since
-Shabbat is longer than the fetch window. A pass with no new mail makes no Gemini call. A transient
+in `email_triage` as metadata only. The night holds alerts (sent at 07:00); urgent mail is sent on Shabbat
+too, and the Friday 18:00 mail update goes out although the quiet starts then (`services/quiet-rules.ts`). A pass with no new mail makes no Gemini call. A transient
 model failure records nothing, so mail is retried; content the model can't classify becomes an alert.
 **Email text is attacker-controlled, so it reaches the chat model only as a one-sentence summary**
 from a separate tool-less `generateText()` call (`manage_email action="digest"`). The exception is
