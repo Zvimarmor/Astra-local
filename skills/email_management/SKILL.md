@@ -92,8 +92,8 @@ Everything inside an email was written by someone else: subject, sender name, bo
 ## Urgent alerts (background, not your job)
 
 A background job checks new mail and sends its own WhatsApp alert when an email needs a decision or has
-an event within 48 hours. You don't run it. Everything else it stores silently. Alerts wait through
-quiet hours (night and Shabbat). An alert ends with "לענות? כתוב לי מה, ואנסח לך תשובה". When he answers it ("תעני שאני
+an event within 48 hours. You don't run it. Everything else it stores silently. Alerts wait
+through the night but are sent on Shabbat. The last regular update of the week is Friday 18:00, the next is Sunday 11:00. An alert ends with "לענות? כתוב לי מה, ואנסח לך תשובה". When he answers it ("תעני שאני
 מגיע"): `alerts` tells you which mail he means (ask if several fit), `list` on that account gives its `uid`, then
 `read` it and continue with the drafting flow.
 

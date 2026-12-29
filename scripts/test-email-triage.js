@@ -157,6 +157,15 @@ async function main() {
         assert.strictEqual((await triage.runEmailTriagePass(deps)).alerted, 1);
         assert.strictEqual(sent.length, 1);
     });
+    await test('urgent mail goes out on Shabbat, when everything else is quiet', async () => {
+        const { deps, sent } = makeDeps({
+            fetchUnread: fetching([mail('p4b', 'a@x.example', 'A', '...')]),
+            generate: async () => JSON.stringify([verdict(0, true)]),
+            quiet: () => true, holdUrgent: () => false,
+        });
+        assert.strictEqual((await triage.runEmailTriagePass(deps)).alerted, 1);
+        assert.strictEqual(sent.length, 1);
+    });
     await test('a failed send stays queued and is retried', async () => {
         let up = false;
         const { deps, sent } = makeDeps({

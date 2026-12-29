@@ -31,6 +31,7 @@ import { dayInfoLines } from './day-info';
 import { runDeparturePass, type DepEvent } from './departures';
 import { formatInviteQuestion, inviteWhen, runEmailTriagePass } from './email-triage';
 import { runPollActions } from './poll-actions';
+import { holdsUrgentMail, mailUpdateAllowed, type QuietReason } from './quiet-rules';
 
 // ─── Reuse compiled tool logic from ../dist (runtime require, not a TS import,
 //     so it sidesteps the services rootDir boundary). config.js loads .env. ───
@@ -136,7 +137,7 @@ function isDue(s: any, n: LocalNow): boolean {
     return true;
 }
 
-function inQuietHours(n: LocalNow): { quiet: boolean; reason: string } {
+function inQuietHours(n: LocalNow): { quiet: boolean; reason: QuietReason } {
     const sc = config.scheduler;
     // Nightly window (handles wrap past midnight, e.g. 22 → 7).
     const night = sc.quietNightStart <= sc.quietNightEnd
@@ -642,12 +643,14 @@ async function tick(): Promise<void> {
             // Quiet-hours policy by job:
             //  - recurring_gen: runs (mutates DB) but stays silent.
             //  - music_alarm: ALWAYS fires + notifies, even at night/Shabbat (user policy).
+            //  - email_digest: the Friday 18:00 one still goes out (quiet-rules.ts).
             //  - everything else: skipped during quiet.
             //  - guest_*: night quiet applies, but Shabbat quiet is the OWNER's
             //    preference and does not gate her messages (config.guest.bypassShabbat).
             const quiet = inQuietHours(n);
             const isGuestJob = GUEST_JOBS.has(s.job);
             const bypassesQuiet = s.job === 'recurring_gen' || s.job === 'music_alarm'
+                || (s.job === 'email_digest' && mailUpdateAllowed(quiet.reason, n.dow, n.hour, s.hour))
                 || (isGuestJob && quiet.reason === 'shabbat' && config.guest.bypassShabbat);
             if (quiet.quiet && !bypassesQuiet) {
                 storage.updateScheduleRun(s.id, n.dateStr, 'skipped_quiet', quiet.reason);
@@ -801,6 +804,7 @@ async function emailTriageTimer(): Promise<void> {
             setSetting: storage.setSetting,
             notify: notifyOwner,
             quiet: () => inQuietHours(localNow()).quiet,
+            holdUrgent: () => holdsUrgentMail(inQuietHours(localNow()).reason),
             now: () => new Date(),
             timezone: TZ,
             windowHours: config.emailTriage.windowHours,
