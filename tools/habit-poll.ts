@@ -8,7 +8,8 @@
  *
  * Votes are end-to-end encrypted with a per-poll secret. The gateway sees that secret once, when
  * its own outgoing poll is echoed back, so onWhatsAppMessage() stores it then and uses it to read
- * the votes. No model is involved. Each vote carries the voter's FULL current selection.
+ * the votes. The action polls (tools/action-polls.ts: tasks, mail, booking time) come through here
+ * too, but for those this process only records the ticks; the scheduler acts on them. No model is involved. Each vote carries the voter's FULL current selection.
  */
 import Database from 'better-sqlite3';
 import crypto from 'crypto';
@@ -18,6 +19,22 @@ export const HABIT_POLL_PREFIX = '✅ ההרגלים של היום';
 /** WhatsApp allows 2-12 options of up to 100 characters. */
 export const MAX_POLL_OPTIONS = 12;
 export const pollOption = (habitName: string) => habitName.trim().slice(0, 100);
+
+/** Shared with storage.ts, which imports it from here (never the other way round). */
+export const ACTION_POLLS_DDL = `CREATE TABLE IF NOT EXISTS action_polls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL,                  -- [{label, ref, hash?}]
+        message_id TEXT UNIQUE,
+        secret BLOB,
+        selected TEXT NOT NULL DEFAULT '[]',    -- option positions ticked right now
+        applied TEXT NOT NULL DEFAULT '{}',     -- position -> what the scheduler did
+        voted_at INTEGER,
+        created_at INTEGER NOT NULL
+    )`;
+/** Our echo arrives within seconds; older unmatched rows are failed sends. */
+const ECHO_WINDOW_MS = 10 * 60_000;
 
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, '..', 'data', 'memory.db');
 const TZ = 'Asia/Jerusalem';
@@ -35,6 +52,7 @@ function getDb(): Database.Database {
         options TEXT NOT NULL,
         selected TEXT NOT NULL DEFAULT '[]'
     )`);
+    handle.exec(ACTION_POLLS_DDL);
     db = handle;
     return db;
 }
@@ -95,6 +113,30 @@ function applyVote(pollId: string, hashes: string[]): void {
     })();
 }
 
+/** Our own action poll, echoed back: store its secret and the hash of each option as sent. */
+function registerActionPoll(messageId: string, name: string, optionNames: string[], secret: Buffer): boolean {
+    const d = getDb();
+    const row = d.prepare('SELECT id, options FROM action_polls WHERE question = ? AND message_id IS NULL AND created_at > ? ORDER BY id DESC')
+        .get(name.trim(), Date.now() - ECHO_WINDOW_MS) as { id: number; options: string } | undefined;
+    if (!row) return false;
+    const options = JSON.parse(row.options) as { label: string; hash?: string }[];
+    for (const o of options) {
+        const sent = optionNames.find(n => n.trim() === o.label);
+        if (sent !== undefined) o.hash = sha256(sent);
+        else console.error('[ActionPoll] an option was changed in sending; its ticks are ignored');
+    }
+    d.prepare('UPDATE action_polls SET message_id = ?, secret = ?, options = ? WHERE id = ?').run(messageId, secret, JSON.stringify(options), row.id);
+    return true;
+}
+
+function recordActionVote(pollId: string, hashes: string[]): void {
+    const d = getDb();
+    const row = d.prepare('SELECT options FROM action_polls WHERE message_id = ?').get(pollId) as { options: string };
+    const options = JSON.parse(row.options) as { hash?: string }[];
+    const selected = options.flatMap((o, i) => (o.hash && hashes.includes(o.hash) ? [i] : []));
+    d.prepare('UPDATE action_polls SET selected = ?, voted_at = ? WHERE message_id = ?').run(JSON.stringify(selected), Date.now(), pollId);
+}
+
 /**
  * Called for every WhatsApp message event. Returns true when it was our habits poll or a vote on
  * it (the plugin then skips it), false for everything else.
@@ -106,7 +148,10 @@ export function onWhatsAppMessage(msg: any, self: { jid?: string | null; lid?: s
         const poll = m.pollCreationMessage || m.pollCreationMessageV2 || m.pollCreationMessageV3;
         if (poll) {
             const secret = m.messageContextInfo?.messageSecret;
-            if (!msg.key?.fromMe || !secret || !String(poll.name || '').startsWith(HABIT_POLL_PREFIX)) return false;
+            if (!msg.key?.fromMe || !secret) return false;
+            if (!String(poll.name || '').startsWith(HABIT_POLL_PREFIX)) {
+                return registerActionPoll(msg.key.id, String(poll.name || ''), (poll.options || []).map((o: any) => String(o.optionName || '')), Buffer.from(secret));
+            }
             const habits = getDb().prepare('SELECT id, name FROM habits').all() as { id: number; name: string }[];
             const options = (poll.options || []).flatMap((o: any) => {
                 const h = habits.find(x => pollOption(x.name) === o.optionName);
@@ -120,13 +165,15 @@ export function onWhatsAppMessage(msg: any, self: { jid?: string | null; lid?: s
         const update = m.pollUpdateMessage;
         if (!update?.vote || !update.pollCreationMessageKey?.id) return false;
         const pollId = update.pollCreationMessageKey.id;
-        const row = getDb().prepare('SELECT secret FROM habit_polls WHERE message_id = ?').get(pollId) as { secret: Buffer } | undefined;
+        const habitPoll = getDb().prepare('SELECT secret FROM habit_polls WHERE message_id = ?').get(pollId) as { secret: Buffer } | undefined;
+        const row = habitPoll || getDb().prepare('SELECT secret FROM action_polls WHERE message_id = ?').get(pollId) as { secret: Buffer } | undefined;
         if (!row) return false;
         const k = msg.key || {};
         const hashes = decryptVote(update.vote, row.secret, pollId, [self?.jid || '', self?.lid || ''],
             [k.participant, k.participantAlt, k.remoteJid, k.remoteJidAlt, k.senderPn, k.senderLid]);
         if (!hashes) console.error('[HabitPoll] could not decrypt a vote');
-        else applyVote(pollId, hashes);
+        else if (habitPoll) applyVote(pollId, hashes);
+        else recordActionVote(pollId, hashes);
         return true;
     } catch (err) {
         console.error('[HabitPoll] error:', String(err).slice(0, 200));

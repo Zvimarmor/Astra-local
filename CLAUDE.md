@@ -111,6 +111,19 @@ the rest. Don't grow them back. `npm run test:messages` covers all of the below.
   them to `dist/habit-poll.js` inside the gateway. It must import neither `config.ts` nor `storage.ts`.
   Votes are encrypted with a secret seen only when our own poll is echoed back, so it's stored in `habit_polls`.
 
+**Polls whose ticks act (2026-12-29).** One mechanism for four polls: today's tasks (08:00), new mail (17:00),
+slipping tasks → calendar (Sunday 09:00), mailing lists (every 4 weeks). `npm run test:polls`.
+- `tools/action-polls.ts` stores each option with what it refers to (`action_polls`) and sends the poll;
+  `tools/habit-poll.ts` in the gateway only records votes; `services/poll-actions.ts` acts on them every 15s
+  (mail and unsubscribes a minute after the last tick) and undoes on un-tick, except for an unsubscribe.
+- **The tick is the approval.** The chat model has only `offer_delete` / `offer_unsubscribe`, which send a poll.
+  Never expose `trashMail` / `restoreMail` / `unsubscribe` from `tools/mailbox.ts` as a tool action: the model reads
+  untrusted mail. Deleting is always a move to Trash. Unsubscribing is RFC 8058 one-click only, for
+  DKIM-verified senders, to public addresses, without following redirects.
+- The mail report covers everything since the last one (`mail_report.since.<account>`), read mail included, using
+  the triage summaries, which are therefore stored for all mail. The university mailbox is reported as text and
+  can't be deleted from until `npm run auth:gmail:huji -- --allow-delete` (scope `gmail.modify`).
+
 ### State & config
 
 - **The MCP server's cwd is `~/.openclaw`, not this repo.** Build paths from `config.projectRoot`, never `process.cwd()`: saved facts were lost this way until 2026-12-29. They now live only in `pending_facts` (`status='approved'`), read with `manage_memory` `list`. Its stdout is the MCP protocol, so `mcp-server.ts` imports `stdio-guard.ts` first.
@@ -197,7 +210,7 @@ model failure records nothing, so mail is retried; content the model can't class
 **Email text is attacker-controlled, so it reaches the chat model only as a one-sentence summary**
 from a separate tool-less `generateText()` call (`manage_email action="digest"`). The exception is
 `action="read"`, which the user asks for to draft a reply. **There is deliberately no send tool:**
-`manage_email` is read-only and replies are drafts the user sends themselves. A skill rule alone isn't
+`manage_email` can't change the mailbox (deleting goes through a poll, see above) and replies are drafts the user sends themselves. A skill rule alone isn't
 enforcement, so adding a send tool would need a code-level confirmation gate. The personal account
 needs `IMAP_USER`/`IMAP_PASSWORD` in `.env`; with them empty, the 17:00 digest skips as if the inbox
 were empty. **The university account uses the Gmail API, not IMAP**, because HUJI's Workspace blocks

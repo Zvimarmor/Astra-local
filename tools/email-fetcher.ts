@@ -14,10 +14,10 @@ import { generateText } from './gemini';
  * Accounts in config.imapAccounts use IMAP; accounts in config.gmailAccounts use the
  * Gmail API (HUJI's Workspace blocks the App Passwords IMAP would need).
  *
- * READ-ONLY on both paths. IMAP mailboxes are opened with EXAMINE (`readOnly: true`), so
+ * READ-ONLY in this file (moving mail to Trash lives in mailbox.ts, behind a poll tick). IMAP mailboxes are opened with EXAMINE (`readOnly: true`), so
  * looking at a message can never mark it read, and ImapFlow speaks IMAP only. The Gmail
- * token only ever holds the gmail.readonly scope, so sending or changing labels is
- * refused by Google itself. There is no send path in here.
+ * token holds gmail.readonly unless the owner chose `npm run auth:gmail:huji -- --allow-delete`,
+ * so by default Google itself refuses any change. There is no send path in here.
  *
  * WHY THE DIGEST SUMMARIZES HERE AND NOT IN THE CHAT MODEL: email is attacker-written
  * text, and the chat model holds tools that change real data (tasks, calendar, money).
@@ -244,7 +244,7 @@ async function gmailBody(m: gmail_v1.Schema$Message, max: number = MAX_BODY_CHAR
 }
 
 /** Fetches `ids` in order. A message deleted since it was listed is skipped. */
-async function getGmailMessages(api: gmail_v1.Gmail, ids: string[], params: gmail_v1.Params$Resource$Users$Messages$Get): Promise<gmail_v1.Schema$Message[]> {
+export async function getGmailMessages(api: gmail_v1.Gmail, ids: string[], params: gmail_v1.Params$Resource$Users$Messages$Get): Promise<gmail_v1.Schema$Message[]> {
     const out: gmail_v1.Schema$Message[] = [];
     for (let i = 0; i < ids.length; i += GMAIL_CONCURRENCY) {
         const got = await Promise.all(ids.slice(i, i + GMAIL_CONCURRENCY).map(id =>

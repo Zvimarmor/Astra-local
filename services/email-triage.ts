@@ -326,8 +326,8 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
                     received_at: e.date,
                     needs_action: c.needs_action ? 1 : 0,
                     event_soon: c.event_soon ? 1 : 0,
-                    // The silent branch keeps metadata only; a summary exists just to be sent.
-                    summary: alert ? c.summary : null,
+                    // Kept for every mail: the daily report shows one line for each.
+                    summary: c.summary || null,
                     proposed_action: alert ? c.proposed_action : null,
                     event_time: alert ? c.event_time : null,
                     alert_status: alert ? 'pending' : 'none',
