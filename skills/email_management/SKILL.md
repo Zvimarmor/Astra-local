@@ -1,3 +1,8 @@
+---
+name: email_management
+description: "Email (manage_email): מה קורה במייל, reading or drafting a reply to an email, and answers (כן / לא / כן 1,3) to Astra's question about adding an invitation to the calendar."
+---
+
 # Email Management Skill
 
 ## When to Activate
@@ -78,9 +83,9 @@ already be read) and continue with the drafting flow.
 The background job also spots event invitations in new mail and asks on WhatsApp: "📅 היי, תרצה שנוסיף
 את האירוע הזה ליומן?", with the details. When the user answers:
 1. Call `manage_email(action="invites")` to get the open invitations and their `invite_id`s.
-2. "כן" with one open invitation → `add_invite` for it. With several: "כן" / "כן לכולן" → each one;
-   "כן 1, 3" → the numbers as shown in the question, in the same order as `invites` (soonest first). If
-   it's unclear which one he means, ask.
+2. A plain "כן" / "כן לכולן" means only the invitations with `in_latest_question: true` → `add_invite`
+   for each of those. "כן 1, 3" → the numbers in the question, which are those same ones in order.
+   Older unanswered ones are added only if he names them. If it's unclear which one he means, ask.
 3. "לא" → `decline_invite`.
 4. Confirm briefly from the tool result: "✅ הוספתי ליומן: <title>, <day> <time>". If the email had no end
    time, say you set an hour.

@@ -1,3 +1,8 @@
+---
+name: habits
+description: "Habit tracking (manage_habits): start tracking, log or list habits. הרגל, הרגלים, streak."
+---
+
 # Habit Tracking Skill
 
 ## When to Activate

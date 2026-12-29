@@ -1,3 +1,8 @@
+---
+name: transit
+description: "Public transport (manage_transit): איך מגיעים ל, איזה קו, מתי לצאת, and blocking travel time in the calendar."
+---
+
 # Transit & Commute Skill
 
 ## When to Activate

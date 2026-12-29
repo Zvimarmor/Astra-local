@@ -1,3 +1,8 @@
+---
+name: expense_tracking
+description: "Zvi's PERSONAL money (manage_finances): expenses, income, budgets, כמה הוצאתי. Shared house money is household_management."
+---
+
 # Expense Tracking & Financial Management Skill
 
 ## When to Activate

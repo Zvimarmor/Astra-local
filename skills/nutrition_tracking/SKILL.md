@@ -1,3 +1,8 @@
+---
+name: nutrition_tracking
+description: "The owner's own calories and macros (manage_nutrition): אכלתי, שתיתי, כמה קלוריות, חלבון, weigh-ins, workouts, saved foods, Aroma items. Read before logging food: it ranks which numbers to use."
+---
+
 # Nutrition Tracking Skill (the user's own)
 
 ## When to Activate

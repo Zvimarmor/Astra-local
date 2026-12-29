@@ -1,6 +1,11 @@
+---
+name: daily_briefing
+description: "On-demand daily summary in chat: סיכום יומי, מה יש לי היום, בריפינג, daily summary. Which tools to call and the Hebrew format."
+---
+
 # Daily Briefing Skill
 
-> NOTE: The **proactive** 08:00 morning and 20:00 evening briefings are sent automatically by
+> NOTE: The **proactive** 08:00 morning briefing is sent automatically (the evening one is off) by
 > the background scheduler service (`dist-services/scheduler.js`), built deterministically from
 > SQLite — NOT by you. This skill is for **on-demand** briefings when the user asks for one in
 > chat. The format below mirrors what the scheduler sends (see `services/report-format.ts`), so

@@ -1,3 +1,8 @@
+---
+name: calendar
+description: "Google Calendar (manage_calendar): read before adding or deleting an event, for the color rules (עינב, מילואים, exams) and the confirm-before-delete rule. Listing events doesn't need it."
+---
+
 # Calendar Skill
 
 ## When to Activate

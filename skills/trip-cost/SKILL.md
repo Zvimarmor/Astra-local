@@ -1,3 +1,8 @@
+---
+name: trip-cost
+description: "Fuel cost of a car trip (manage_transit action=calculate_trip_cost): כמה יעלה לי לנסוע ל, עלות דלק."
+---
+
 # Car Trip Fuel Cost Skill
 
 ## When to Activate
