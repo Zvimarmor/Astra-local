@@ -13,7 +13,7 @@ import { sendWhatsAppPoll } from './whatsapp-send';
 import { createActionPoll, deleteActionPoll, getActionPoll, getSetting } from './storage';
 import { MAX_POLL_OPTIONS } from './habit-poll';
 
-export type PollKind = 'task' | 'mail_delete' | 'unsubscribe' | 'focus';
+export type PollKind = 'task' | 'mail_delete' | 'unsubscribe' | 'focus' | 'invite';
 export interface PollChoice { label: string; ref: any }
 
 const LABEL_MAX = 100; // WhatsApp's limit

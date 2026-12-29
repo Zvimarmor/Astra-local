@@ -216,6 +216,16 @@ db.exec(`
     }
 }
 
+// Mail update twice a day, 11:00 and 18:00 (was once, at 17:00). catch_up=0: a missed one isn't sent
+// hours late, because the next one covers everything since the last. Runs once.
+{
+    const rows = db.prepare("SELECT id, hour FROM schedules WHERE job = 'email_digest'").all() as { id: number; hour: number }[];
+    if (rows.length === 1 && rows[0].hour === 17) {
+        db.prepare('UPDATE schedules SET hour = 11, minute = 0, catch_up = 0 WHERE id = ?').run(rows[0].id);
+        db.prepare("INSERT INTO schedules (job, hour, minute, days, enabled, catch_up) SELECT job, 18, 0, days, enabled, 0 FROM schedules WHERE id = ?").run(rows[0].id);
+    }
+}
+
 // Polls whose ticks act (tools/action-polls.ts), and their jobs. Each row is added once; turning
 // one off afterwards sticks.
 db.exec(ACTION_POLLS_DDL);
@@ -237,6 +247,8 @@ for (const [job, hour, days] of [['task_poll', 8, '0,1,2,3,4,5'], ['focus_poll',
 {
     const cols = db.prepare('PRAGMA table_info(email_invites)').all() as { name: string }[];
     if (!cols.some(c => c.name === 'kind')) db.exec("ALTER TABLE email_invites ADD COLUMN kind TEXT NOT NULL DEFAULT 'event'");
+    // urgent = asked about right away; the rest wait for the 11:00 / 18:00 mail update.
+    if (!cols.some(c => c.name === 'urgent')) db.exec('ALTER TABLE email_invites ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
 }
 
 // Migration (2026-12-29): when a recurring template was created, so catch-up after a day
@@ -1565,6 +1577,12 @@ export function getPendingEmailAlerts(): any[] {
     return db.prepare("SELECT * FROM email_triage WHERE alert_status = 'pending' ORDER BY received_at").all();
 }
 
+/** Urgent mail the owner was alerted to lately, newest first: what "answer it" in chat refers to. */
+export function getRecentEmailAlerts(hours = 48): any[] {
+    return db.prepare(`SELECT account, sender, subject, summary, proposed_action, received_at FROM email_triage
+        WHERE alert_status = 'sent' AND alerted_at > datetime('now', ?) ORDER BY alerted_at DESC, received_at DESC LIMIT 10`).all(`-${hours} hours`);
+}
+
 export function markEmailAlertsSent(rows: { account: string; message_key: string }[]): void {
     const stmt = db.prepare(
         "UPDATE email_triage SET alert_status = 'sent', alerted_at = CURRENT_TIMESTAMP WHERE account = ? AND message_key = ?"
@@ -1580,6 +1598,7 @@ export interface EmailInvite {
     location: string | null; status: string; calendar_event_id: string | null;
     created_at: string; asked_at: string | null; decided_at: string | null;
     kind: 'event' | 'deadline';
+    urgent: number;
 }
 
 /** Same event mailed twice ("REMINDER:", "TODAY:", a forward)? Same day, no conflicting
@@ -1597,7 +1616,7 @@ export function isSameInvite(a: { title: string; event_date: string; start_time:
 export function recordEmailInvite(row: {
     account: string; message_key: string; sender: string; subject: string; title: string;
     event_date: string; start_time: string | null; end_time: string | null; location: string | null;
-    kind?: 'event' | 'deadline';
+    kind?: 'event' | 'deadline'; urgent?: boolean;
 }): void {
     const kind = row.kind || 'event';
     const sameDay = db.prepare("SELECT title, event_date, start_time FROM email_invites WHERE event_date = ? AND kind = ? AND status <> 'duplicate'")
@@ -1605,9 +1624,9 @@ export function recordEmailInvite(row: {
     const status = sameDay.some(e => isSameInvite(e, row)) ? 'duplicate' : 'pending';
     db.prepare(
         `INSERT OR IGNORE INTO email_invites
-           (account, message_key, sender, subject, title, event_date, start_time, end_time, location, status, kind)
-         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location, @status, @kind)`
-    ).run({ ...row, status, kind });
+           (account, message_key, sender, subject, title, event_date, start_time, end_time, location, status, kind, urgent)
+         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location, @status, @kind, @urgent)`
+    ).run({ ...row, status, kind, urgent: row.urgent ? 1 : 0 });
 }
 
 /** Found but not yet asked about. Past events are expired rather than asked. */
@@ -1633,7 +1652,7 @@ export function getEmailInvite(id: number): EmailInvite | undefined {
     return db.prepare('SELECT * FROM email_invites WHERE id = ?').get(id) as EmailInvite | undefined;
 }
 
-export function setEmailInviteStatus(id: number, status: 'added' | 'declined', calendarEventId?: string): void {
+export function setEmailInviteStatus(id: number, status: 'added' | 'declined' | 'asked', calendarEventId?: string): void {
     db.prepare('UPDATE email_invites SET status = ?, calendar_event_id = COALESCE(?, calendar_event_id), decided_at = CURRENT_TIMESTAMP WHERE id = ?')
         .run(status, calendarEventId || null, id);
 }

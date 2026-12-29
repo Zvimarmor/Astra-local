@@ -29,7 +29,7 @@ import {
 } from './report-format';
 import { dayInfoLines } from './day-info';
 import { runDeparturePass, type DepEvent } from './departures';
-import { runEmailTriagePass } from './email-triage';
+import { formatInviteQuestion, inviteWhen, runEmailTriagePass } from './email-triage';
 import { runPollActions } from './poll-actions';
 
 // ─── Reuse compiled tool logic from ../dist (runtime require, not a TS import,
@@ -46,6 +46,8 @@ const { parseTimeInput, toLocalIso } = require(path.join(DIST, 'local-time.js'))
 const { HABIT_POLL_PREFIX, MAX_POLL_OPTIONS, pollOption } = require(path.join(DIST, 'habit-poll.js'));
 // Polls whose ticks act: tasks, mail clean-up, booking time for tasks that keep slipping.
 const { sendActionPoll, whatsAppIsDown } = require(path.join(DIST, 'action-polls.js'));
+const { emailInviteTools } = require(path.join(DIST, 'email-invites.js'));
+const { taskTools } = require(path.join(DIST, 'tasks.js'));
 const { sendMailReport, offerUnsubscribe } = require(path.join(DIST, 'mail-cleanup.js'));
 const { trashMail, restoreMail, unsubscribe } = require(path.join(DIST, 'mailbox.js'));
 const { findFocusSlots, bookFocusSlot, unbookFocusSlot } = require(path.join(DIST, 'planner.js'));
@@ -324,6 +326,17 @@ async function sendFocusPoll(dateStr: string): Promise<string> {
         slots.map((s: any) => ({ label: `${clip(s.title, 60)} · ${shortDay(s.date)}, ${s.start}–${s.end}`, ref: s }))) ? 'sent' : 'error';
 }
 
+/** Events and deadlines found in mail that weren't urgent enough to ask about on the spot. */
+async function askAboutInvites(dateStr: string): Promise<boolean> {
+    const rows = storage.getPendingEmailInvites(dateStr).slice(0, MAX_POLL_OPTIONS);
+    if (!rows.length) return false;
+    const sent = await sendActionPoll('invite', '📅 מצאתי במיילים. להוסיף? סימון = ליומן או למשימות', rows.map((r: any) => ({
+        label: `${r.kind === 'deadline' ? '📌' : '📅'} ${clip(r.title, 60)} · ${r.kind === 'deadline' ? 'עד ' : ''}${inviteWhen(r)}`, ref: { id: r.id, title: r.title },
+    }))) || (await notifyOwner('Astra: invitations', formatInviteQuestion(rows))).delivered;
+    if (sent) storage.markEmailInvitesAsked(rows.map((r: any) => r.id));
+    return sent;
+}
+
 /** Every four weeks: which mailing lists to leave. */
 const K_UNSUB_LAST = 'unsubscribe.last_poll_at';
 async function sendUnsubscribePoll(): Promise<string> {
@@ -378,7 +391,8 @@ async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: s
             // Marked as reported only once everything reached him; otherwise it's in the next report.
             if (r.text && !(await notifyOwner('Astra: email_digest', r.text)).delivered) return { status: 'error', message: null };
             r.commit();
-            return { status: r.polls || r.text ? 'sent' : 'skipped_empty', message: null };
+            const asked = await askAboutInvites(n.dateStr);
+            return { status: r.polls || r.text || asked ? 'sent' : 'skipped_empty', message: null };
         }
         // RE-ENABLED 2026-08-06 alongside the manage_music chat tool: spotifyd is
         // back up (it had only been stopped, never uninstalled). Without this case
@@ -876,6 +890,17 @@ async function pollActionsTimer(): Promise<void> {
                 return r;
             },
             unbook: unbookFocusSlot,
+            addInvite: async id => {
+                if (storage.getEmailInvite(id)?.status === 'added') return { ok: false }; // he said yes in chat
+                const r = await emailInviteTools.add_invite.execute({ invite_id: id });
+                if (r.status !== 'success') throw new Error(r.error);
+                return { ok: true, undo: r.task_id ? { task_id: r.task_id } : { event_id: storage.getEmailInvite(id).calendar_event_id } };
+            },
+            removeInvite: async (id, undo) => {
+                if (undo.event_id) await unbookFocusSlot(undo.event_id);
+                else if (storage.getTaskById(undo.task_id)?.status === 'Pending') await taskTools.delete_task.execute({ taskId: undo.task_id });
+                storage.setEmailInviteStatus(id, 'asked');
+            },
         });
     } catch (err: any) {
         console.error('[Polls] error —', String(err?.message || err).slice(0, 200));
