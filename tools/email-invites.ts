@@ -45,12 +45,13 @@ export const emailInviteTools = {
         execute: async () => {
             try {
                 const open = storage.getOpenEmailInvites(today());
+                const latest = open[0]?.asked_at;
                 return {
                     status: 'success',
                     count: open.length,
-                    invites: open.map(view),
+                    invites: open.map(r => ({ ...view(r), in_latest_question: r.asked_at === latest })),
                     note: open.length
-                        ? 'These are the invitations Astra asked about and the user has not answered. Add only the ones he said yes to.'
+                        ? 'Invitations the user has not answered. A plain "yes" (also "yes to all") covers ONLY the ones with in_latest_question=true, numbered in this order. Older ones need the user to name them.'
                         : 'No open invitations.',
                 };
             } catch (err: any) {

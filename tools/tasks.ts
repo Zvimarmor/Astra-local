@@ -1,5 +1,5 @@
 import {
-    addTask, getPendingTasks, completeTask, deleteTask, updateTask, resolveTaskId, getTask,
+    addTask, getPendingTasks, completeTask, deleteTask, updateTask, findPendingTasks, getTask,
     getStaleTasks, resolveProjectId, todayStr, dateOffsetStr, ensureDailyRollover, rollOverTasks,
     CHRONIC_ROLLOVER_THRESHOLD,
     type TaskFilter, type TaskRow, type TaskState,
@@ -56,6 +56,12 @@ async function pullCompletions(): Promise<{ google_tasks?: string; completed_in_
 /** ISO date (YYYY-MM-DD) shape check — no Date parsing, no timezone surprises. */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** A real calendar date, so 2026-02-31 is refused rather than stored. */
+export function isRealDate(s: string): boolean {
+    const d = new Date(`${s}T12:00:00Z`);
+    return ISO_DATE.test(s) && !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
 /**
  * Normalise a date argument to YYYY-MM-DD.
  *
@@ -72,7 +78,7 @@ function parseDate(v: any): string | null | undefined {
     if (v === null || v === '' || v === 'none' || v === 'clear') return null;
 
     const s = String(v).trim().toLowerCase();
-    if (ISO_DATE.test(s)) return s;
+    if (isRealDate(s)) return s;
     if (s === 'today') return todayStr();
     if (s === 'tomorrow') return dateOffsetStr(1);
     if (s === 'yesterday') return dateOffsetStr(-1);
@@ -82,6 +88,23 @@ function parseDate(v: any): string | null | undefined {
 
     // Unparseable: treat as "not supplied" rather than guessing a wrong date.
     return undefined;
+}
+
+/** Error for a date that was given but can't be read, so it is never dropped silently. */
+function badDate(field: string, v: any): Record<string, any> | null {
+    if (parseDate(v) !== undefined || v === undefined) return null;
+    return { status: 'error', error: `Could not read ${field} "${v}" as a date. Nothing was changed. Use a real date as YYYY-MM-DD.` };
+}
+
+/** Why a task reference didn't resolve: nothing matches, or several do and the user must pick. */
+function notResolved(ref: any): Record<string, any> {
+    const hits = findPendingTasks(ref);
+    if (hits.length < 2) return { status: 'error', error: 'Task not found or already completed.' };
+    return {
+        status: 'ambiguous',
+        error: `${hits.length} tasks match "${ref}". Nothing was changed. Ask the user which one, then use its id.`,
+        candidates: hits.slice(0, 10),
+    };
 }
 
 /** Accept both the new and the legacy spelling of the estimate parameter. */
@@ -170,6 +193,9 @@ export const taskTools = {
         },
         execute: async (args: any) => {
             try {
+                if (!String(args.title || '').trim()) return { status: "error", error: "A task title is required." };
+                const bad = badDate('planned_date', args.planned_date ?? args.due_date) || badDate('deadline', args.deadline);
+                if (bad) return bad;
                 // Legacy `due_date` maps to planned_date, never to deadline: the old
                 // parameter meant both, and guessing "deadline" would resurrect the
                 // false-alarm problem the split exists to fix.
@@ -292,10 +318,10 @@ export const taskTools = {
                 // evidence the original estimate was wrong.
                 const before = getTask(args.taskId);
                 const success = completeTask(args.taskId);
-                if (!success) return { status: "error", error: "Task not found or already completed." };
+                if (!success) return notResolved(args.taskId);
                 const sync = before ? await syncTaskToGoogle(before.id) : 'off';
 
-                let message = "Task marked as completed.";
+                let message = before ? `Task ${before.id} "${before.title}" marked as completed.` : "Task marked as completed.";
                 if (before && (before.rollover_count || 0) >= CHRONIC_ROLLOVER_THRESHOLD) {
                     message += ` (finally — it had rolled over ${before.rollover_count} times.)`;
                 }
@@ -324,9 +350,9 @@ export const taskTools = {
                 const success = deleteTask(args.taskId);
                 if (success) {
                     const sync = before ? await deleteGoogleTask(before.google_task_id) : 'off';
-                    return { status: "success", message: "Task deleted.", ...gt(sync) };
+                    return { status: "success", message: before ? `Task ${before.id} "${before.title}" deleted.` : "Task deleted.", ...gt(sync) };
                 } else {
-                    return { status: "error", error: "Task not found." };
+                    return notResolved(args.taskId);
                 }
             } catch (err: any) {
                 console.error("[Tasks] Error deleting task:", err.message);
@@ -354,6 +380,8 @@ export const taskTools = {
         },
         execute: async (args: any) => {
             try {
+                const bad = badDate('planned_date', args.planned_date ?? args.due_date) || badDate('deadline', args.deadline);
+                if (bad) return bad;
                 const patch: any = {};
                 if (args.title !== undefined) patch.title = args.title;
                 if (args.priority !== undefined) patch.priority = args.priority;
@@ -383,7 +411,7 @@ export const taskTools = {
                 }
 
                 const id = updateTask(args.taskId, patch);
-                if (!id) return { status: "error", error: "Task not found." };
+                if (!id) return notResolved(args.taskId);
                 return { status: "success", taskId: id, message: `Task ${id} updated.`, ...gt(await syncTaskToGoogle(id)) };
             } catch (err: any) {
                 console.error("[Tasks] Error updating task:", err.message);
@@ -413,7 +441,7 @@ export const taskTools = {
                 }
                 const before = getTask(args.taskId);
                 const id = updateTask(args.taskId, { plannedDate: when, state: 'planned' });
-                if (!id) return { status: "error", error: "Task not found." };
+                if (!id) return notResolved(args.taskId);
 
                 let message = `Task ${id} planned for ${when}.`;
                 // A deliberate re-plan is a fresh commitment, so the rollover flag
@@ -440,7 +468,7 @@ export const taskTools = {
             type: "object",
             properties: {
                 taskId: { type: "string", description: "The task ID (e.g., T1) or part of the task title" },
-                waiting_on: { type: "string", description: "Who or what it's blocked on. Omit (or pass 'clear') to un-block it." },
+                waiting_on: { type: "string", description: "Who or what it's blocked on. Pass 'clear' to un-block it." },
             },
             required: ["taskId"]
         },
@@ -449,9 +477,10 @@ export const taskTools = {
                 const raw = args.waiting_on === undefined ? undefined : String(args.waiting_on).trim();
                 const unblock = raw !== undefined && ['', 'clear', 'none', 'no'].includes(raw.toLowerCase());
 
-                const state: TaskState = unblock ? 'planned' : 'waiting';
+                const cur = getTask(args.taskId);
+                const state: TaskState = !unblock ? 'waiting' : (cur?.planned_date || cur?.deadline) ? 'planned' : 'inbox';
                 const id = updateTask(args.taskId, { state, waitingOn: unblock ? null : (raw ?? null) });
-                if (!id) return { status: "error", error: "Task not found." };
+                if (!id) return notResolved(args.taskId);
                 return {
                     status: "success",
                     taskId: id,

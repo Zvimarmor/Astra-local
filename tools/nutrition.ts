@@ -27,6 +27,15 @@ function num(v: any): number | null {
     return typeof n === 'number' && Number.isFinite(n) ? n : null;
 }
 
+/** A supplied date must be a real YYYY-MM-DD: "yesterday" used to be stored as-is and vanish. */
+function badDate(v: any): Record<string, any> | null {
+    if (v === undefined || v === null || v === '') return null;
+    const s = String(v);
+    const d = new Date(`${s}T12:00:00Z`);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s) return null;
+    return { status: 'error', error: `Could not read date "${s}". Nothing was changed. Use YYYY-MM-DD.` };
+}
+
 /** Compact status block returned by most actions, so the model always knows the budget. */
 function statusPayload(s: store.DayStatus) {
     return {
@@ -145,13 +154,16 @@ export function makeNutritionTools(userId: string) {
                     activity_level: level as store.ActivityLevel,
                     goal: goal as store.Goal,
                     goal_rate_kg_week: rate,
-                    target_override: num(a.target_override),
+                    // Kept across a weight/age update; a new goal, or 0, clears it.
+                    target_override: a.target_override !== undefined && a.target_override !== null
+                        ? (num(a.target_override) || null)
+                        : (a.goal !== undefined || a.goal_rate_kg_week !== undefined) ? null : (existing?.target_override ?? null),
                 });
                 const t = store.deriveTargets(p);
 
                 const notes: string[] = [];
                 if (rateClamped) notes.push('Requested rate was above 1 kg/week and was capped at 1 kg/week.');
-                if (t.floored) notes.push(`Target hit the ${p.sex === 'male' ? 1500 : 1200} kcal safety floor — tell her the goal was eased, and that a faster loss needs a dietitian, not an app.`);
+                if (t.floored) notes.push(`Target hit the ${p.sex === 'male' ? 1500 : 1200} kcal safety floor — tell the user the goal was eased, and that a faster loss needs a dietitian, not an app.`);
 
                 return {
                     status: 'success',
@@ -186,6 +198,8 @@ export function makeNutritionTools(userId: string) {
         execute: async (a: any = {}) => {
             try {
                 if (!store.getProfile(GUEST_USER)) return NEEDS_ONBOARDING;
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 // A saved food supplies exact values (× servings); explicit numbers win.
                 let saved: store.SavedFood | null = null;
                 const servings = num(a.servings) ?? 1;
@@ -250,6 +264,8 @@ export function makeNutritionTools(userId: string) {
         execute: async (a: any = {}) => {
             try {
                 if (!store.getProfile(GUEST_USER)) return NEEDS_ONBOARDING;
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 const desc = String(a.description || '').trim();
                 const burned = num(a.calories_burned);
                 if (!desc) return { status: 'error', error: 'description is required.' };
@@ -281,6 +297,8 @@ export function makeNutritionTools(userId: string) {
         parameters: { type: 'object', properties: { date: { type: 'string' } } },
         execute: async (a: any = {}) => {
             try {
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 const s = store.getDayStatus(GUEST_USER, a.date);
                 if (!s) return NEEDS_ONBOARDING;
                 return {
@@ -302,6 +320,8 @@ export function makeNutritionTools(userId: string) {
         parameters: { type: 'object', properties: { date: { type: 'string' } } },
         execute: async (a: any = {}) => {
             try {
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 const report = store.buildDailyReportHe(GUEST_USER, a.date);
                 if (!report) return NEEDS_ONBOARDING;
                 // Pre-formatted Hebrew: the skill tells the model to send it as-is.
@@ -344,6 +364,8 @@ export function makeNutritionTools(userId: string) {
             try {
                 const p = store.getProfile(GUEST_USER);
                 if (!p) return NEEDS_ONBOARDING;
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 const w = num(a.weight_kg);
                 if (w === null || w < 30 || w > 300) return { status: 'error', error: 'weight_kg must be between 30 and 300.' };
                 store.logWeight(GUEST_USER, w, a.date);
@@ -370,6 +392,8 @@ export function makeNutritionTools(userId: string) {
         execute: async (a: any = {}) => {
             try {
                 if (!store.getProfile(GUEST_USER)) return NEEDS_ONBOARDING;
+                const bad = badDate(a.date);
+                if (bad) return bad;
                 const kind = a.kind === 'activity' ? 'activity' : 'food';
                 const date = a.date || store.todayStr();
 

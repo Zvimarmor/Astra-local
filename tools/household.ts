@@ -483,9 +483,13 @@ export function addShoppingItems(actor: Person, text: string): Record<string, an
 /** Mark items purchased by id, by name match, or all of them. */
 export function markPurchased(actor: Person, ids?: number[], names?: string[], all?: boolean): Record<string, any> {
     const open = listShopping('pending');
-    const targets = all ? open : open.filter(i =>
-        (ids || []).map(Number).includes(i.id) ||
-        (names || []).some(n => n && (i.item_name.includes(n.trim()) || n.trim().includes(i.item_name))));
+    // An exact name wins: "חלב" must not also tick off "שוקולד חלב" when plain חלב is listed.
+    const byName = (n: string) => {
+        const exact = open.filter(i => i.item_name.trim() === n.trim());
+        return exact.length ? exact : open.filter(i => n.trim() && (i.item_name.includes(n.trim()) || n.trim().includes(i.item_name)));
+    };
+    const wanted = new Set([...(ids || []).map(Number), ...(names || []).flatMap(n => byName(n || '').map(i => i.id))]);
+    const targets = all ? open : open.filter(i => wanted.has(i.id));
     if (!targets.length) return { status: 'error', error: 'None of those items is on the open list', open_items: open.map(i => ({ id: i.id, item: i.item_name, quantity: i.quantity })) };
     const upd = db.prepare("UPDATE household_shopping_list SET status = 'purchased', purchased_at = CURRENT_TIMESTAMP, purchased_by = ? WHERE id = ?");
     db.transaction(() => { for (const t of targets) upd.run(actor, t.id); })();
