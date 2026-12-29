@@ -70,6 +70,11 @@ export const config = {
     googleMapsApiKey: (process.env.GOOGLE_MAPS_API_KEY || '').trim(),
     // Default trip origin when the user doesn't name one ("how do I get to X?").
     homeAddress: (process.env.HOME_ADDRESS || '').trim(),
+    // Hours that focused work is offered for (the Sunday poll that books tasks which keep slipping).
+    focusHours: {
+        start: parseInt(process.env.FOCUS_START_HOUR || '9', 10),
+        end: parseInt(process.env.FOCUS_END_HOUR || '14', 10),
+    },
     // City for the briefing's weather and Shabbat times (default Jerusalem). City-level on
     // purpose: these go to public services, so never put a home address here.
     city: {

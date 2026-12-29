@@ -136,6 +136,11 @@ phone. It is automatic and bi-directional — there is no sync action to call:
 - No `google_tasks` field on a `list` result = the mirror isn't set up on this machine (no token);
   only then say it isn't connected.
 
+### The morning poll
+At 08:00 today's tasks arrive as a WhatsApp poll. A tick completes the task (in Google Tasks too), and un-ticking
+reopens it, so there is no need to report in text. On Sunday a second poll offers a free slot in his focus hours
+(09:00-14:00) for tasks that rolled over 3+ times; a tick puts it in the calendar.
+
 ### Reminders at an exact time
 A task has a day; a **reminder** pings on WhatsApp at an hour. If the user names a time ("תזכירי לי
 ב-18:00 להתקשר לאמא", "תזכירי לי בעוד 20 דקות"), use a reminder, not a task. No time ("תזכירי לי לקנות

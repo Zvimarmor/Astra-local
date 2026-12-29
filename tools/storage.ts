@@ -1,3 +1,4 @@
+import { ACTION_POLLS_DDL } from './habit-poll';
 import Database from 'better-sqlite3';
 import { config } from './config';
 
@@ -212,6 +213,15 @@ db.exec(`
     const cols = db.prepare('PRAGMA table_info(schedules)').all() as { name: string }[];
     if (!cols.some(c => c.name === 'payload')) {
         db.exec('ALTER TABLE schedules ADD COLUMN payload TEXT');
+    }
+}
+
+// Polls whose ticks act (tools/action-polls.ts), and their jobs. Each row is added once; turning
+// one off afterwards sticks.
+db.exec(ACTION_POLLS_DDL);
+for (const [job, hour, days] of [['task_poll', 8, '0,1,2,3,4,5'], ['focus_poll', 9, '0'], ['unsubscribe_poll', 18, '0,1,2,3,4']] as const) {
+    if (!db.prepare('SELECT 1 FROM schedules WHERE job = ?').get(job)) {
+        db.prepare('INSERT INTO schedules (job, hour, minute, days, enabled, catch_up) VALUES (?, ?, 0, ?, 1, 1)').run(job, hour, days);
     }
 }
 
@@ -834,6 +844,12 @@ export function completeTask(taskId: string): boolean {
     // with the coarse Pending/Completed flag every legacy reader still uses.
     return db.prepare("UPDATE tasks SET status = 'Completed', state = 'done', completed_at = ? WHERE id = ?")
         .run(new Date().toISOString(), id).changes > 0;
+}
+
+/** Undo a completion (a tick removed from the morning poll). Exact id only. */
+export function reopenTask(id: string): boolean {
+    return db.prepare(`UPDATE tasks SET status = 'Pending', completed_at = NULL,
+        state = CASE WHEN planned_date IS NULL THEN 'inbox' ELSE 'planned' END WHERE id = ? AND status = 'Completed'`).run(id).changes > 0;
 }
 
 /** Delete exactly one task: a pending one by id or title, or a completed one by exact id. */
@@ -1513,8 +1529,8 @@ export function setSetting(key: string, value: string): void {
 }
 
 // ─── Email triage (services/email-triage.ts) ─────────────────────────────────
-// Metadata only, never bodies. summary/proposed_action/event_time are filled just for
-// mail that alerts. alert_status: 'none' (silent) | 'pending' (queued) | 'sent'.
+// Never bodies. The one-line summary is kept for all mail (the daily report shows it);
+// proposed_action/event_time only for mail that alerts. alert_status: 'none' (silent) | 'pending' (queued) | 'sent'.
 export function getTriagedEmailKeys(account: string, keys: string[]): Set<string> {
     const known = new Set<string>();
     const stmt = db.prepare('SELECT 1 FROM email_triage WHERE account = ? AND message_key = ?');
@@ -1522,11 +1538,15 @@ export function getTriagedEmailKeys(account: string, keys: string[]): Set<string
     return known;
 }
 
-/** Mail the owner already got a message about: an urgent alert, or a stored invitation/deadline. */
-export function getToldEmailKeys(account: string, keys: string[]): Set<string> {
-    const alerted = db.prepare("SELECT 1 FROM email_triage WHERE account = ? AND message_key = ? AND alert_status <> 'none'");
-    const invited = db.prepare('SELECT 1 FROM email_invites WHERE account = ? AND message_key IN (?, ?)');
-    return new Set(keys.filter(k => alerted.get(account, k) || invited.get(account, k, `${k}#deadline`)));
+/** What triage said about these messages, for the daily mail report. */
+export function getTriageNotes(account: string, keys: string[]): Map<string, { summary: string | null; alerted: boolean }> {
+    const stmt = db.prepare("SELECT summary, alert_status <> 'none' AS alerted FROM email_triage WHERE account = ? AND message_key = ?");
+    const out = new Map<string, { summary: string | null; alerted: boolean }>();
+    for (const k of keys) {
+        const r = stmt.get(account, k) as { summary: string | null; alerted: number } | undefined;
+        if (r) out.set(k, { summary: r.summary, alerted: !!r.alerted });
+    }
+    return out;
 }
 
 export function recordEmailTriage(row: {
@@ -1734,4 +1754,34 @@ export function claimSenderNotice(sender: string, now: number = Date.now()): boo
         return true;
     });
     return claim();
+}
+
+// ─── Action polls (tools/action-polls.ts, services/poll-actions.ts) ───────────
+
+export interface ActionPoll {
+    id: number; kind: string; question: string; message_id: string | null; voted_at: number | null; created_at: number;
+    options: { label: string; ref: any; hash?: string }[];
+    selected: number[];
+    applied: Record<string, any>;
+}
+const toPoll = (r: any): ActionPoll => ({ ...r, options: JSON.parse(r.options), selected: JSON.parse(r.selected), applied: JSON.parse(r.applied) });
+const POLL_COLUMNS = 'id, kind, question, message_id, voted_at, created_at, options, selected, applied';
+
+export function createActionPoll(kind: string, question: string, options: { label: string; ref: any }[]): number {
+    return Number(db.prepare('INSERT INTO action_polls (kind, question, options, created_at) VALUES (?, ?, ?, ?)')
+        .run(kind, question, JSON.stringify(options), Date.now()).lastInsertRowid);
+}
+export function getActionPoll(id: number): ActionPoll | null {
+    const r = db.prepare(`SELECT ${POLL_COLUMNS} FROM action_polls WHERE id = ?`).get(id);
+    return r ? toPoll(r) : null;
+}
+export function deleteActionPoll(id: number): void {
+    db.prepare('DELETE FROM action_polls WHERE id = ?').run(id);
+}
+/** Polls someone voted on, sent since `sinceMs`. */
+export function getVotedPolls(sinceMs: number): ActionPoll[] {
+    return db.prepare(`SELECT ${POLL_COLUMNS} FROM action_polls WHERE voted_at IS NOT NULL AND created_at > ? ORDER BY id`).all(sinceMs).map(toPoll);
+}
+export function savePollApplied(id: number, applied: Record<string, any>): void {
+    db.prepare('UPDATE action_polls SET applied = ? WHERE id = ?').run(JSON.stringify(applied), id);
 }

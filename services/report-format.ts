@@ -98,12 +98,27 @@ function deadlineNote(t: TaskLike, today: string): string {
 
 export const TOP_TASKS = 3;
 
+export const POLL_TASKS = 6;
+
+/** The tasks for the morning poll: missed and same-day deadlines first, then the most important. */
+export function pollTasks(ranked: TaskLike[], today: string): TaskLike[] {
+    const open = ranked.filter(t => t.state !== 'waiting' && !(t.planned_date && t.planned_date > today && !(t.deadline && t.deadline <= today)));
+    const must = open.filter(t => t.deadline && t.deadline <= today);
+    return [...must, ...open.filter(t => !must.includes(t))].slice(0, POLL_TASKS);
+}
+export const pollTaskLabel = (t: TaskLike, today: string) => `${clip(t.title, 65)}${deadlineNote(t, today)}`;
+
+/** The same tasks as text, for when the poll can't be sent. */
+export const taskListMessage = (tasks: TaskLike[], today: string) =>
+    compose([`🎯 ${b('המשימות של היום')}`, ...tasks.map(t => `• ${pollTaskLabel(t, today)}`)]);
+
 /**
  * The morning message: the day's events and the three tasks that matter most.
  * `ranked` = open tasks, most important first (tools/task-queue.ts). Missed and same-day
- * deadlines always show, even past the limit of three.
+ * deadlines always show, even past the limit of three. With `tasksInPoll` the tasks are left out:
+ * they arrive right after it as a poll to tick.
  */
-export function morningMessage(d: { name: string; date: string; tz: string; info: string[]; events: EventLike[] | null; ranked: TaskLike[] }): string {
+export function morningMessage(d: { name: string; date: string; tz: string; info: string[]; events: EventLike[] | null; ranked: TaskLike[]; tasksInPoll?: boolean }): string {
     const open = d.ranked.filter(t => t.state !== 'waiting');
     const must = open.filter(t => t.deadline && t.deadline <= d.date);
     const others = open.filter(t => !must.includes(t) && !(t.planned_date && t.planned_date > d.date));
@@ -113,6 +128,7 @@ export function morningMessage(d: { name: string; date: string; tz: string; info
     const L = [`☀️ ${b(`בוקר טוב ${d.name}`)} · ${shortDay(d.date)}`, ...d.info, ''];
     const agenda = agendaLines(d.events, d.tz);
     L.push(...(agenda.length ? [`📅 ${b('ביומן')}`, ...agenda] : ['📅 היומן פנוי היום']), '');
+    if (d.tasksInPoll) return compose(L);
     if (top.length) {
         L.push(`🎯 ${b('הכי חשוב היום')}`, ...top.map(t => `• ${clip(t.title)}${deadlineNote(t, d.date)}`));
         if (left > 0) L.push(more(left, left === 1 ? 'פתוחה' : 'פתוחות'));
@@ -171,17 +187,6 @@ export function monthlyMoneyMessage(d: { date: string; income: number; expenses:
     if (d.categories.length) L.push(`הכי הרבה: ${d.categories.slice(0, 3).map(c => `${c.category} ${NIS(c.total)}`).join(', ')}`);
     const over = d.alerts.filter(a => a.alert === 'over');
     if (over.length) L.push(`🔴 חריגה מהתקציב: ${over.map(a => a.category).join(', ')}`);
-    return compose(L);
-}
-
-/** New unread mail of the last day. Mail Astra already messaged about is filtered out before this. */
-export function mailMessage(mails: { from: string; subject: string }[], failed: string[]): string | null {
-    if (!mails.length && !failed.length) return null;
-    const sender = (f: string) => clip(f.replace(/<[^>]*>/g, '').replace(/"/g, '').trim() || f, 25);
-    const L: string[] = [];
-    if (mails.length) L.push(`📧 ${b(`${mails.length} מיילים חדשים היום`)}`, ...mails.slice(0, 5).map(m => `• ${sender(m.from)}: ${clip(m.subject, 50)}`));
-    if (mails.length > 5) L.push(`ועוד ${mails.length - 5}`);
-    for (const a of failed) L.push(`⚠️ לא הצלחתי לבדוק את תיבת ${a}`);
     return compose(L);
 }
 

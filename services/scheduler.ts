@@ -22,14 +22,15 @@
 
 import path from 'path';
 import {
-    b, hebrewDays, shortDay,
+    b, clip, hebrewDays, shortDay, CHRONIC_ROLLOVER_THRESHOLD,
     morningMessage, eveningMessage, deadlineMessage, staleMessage, weeklyMessage,
-    budgetMessage, monthlyMoneyMessage, mailMessage,
+    budgetMessage, monthlyMoneyMessage, pollTasks, pollTaskLabel, taskListMessage,
     type EventLike, type TaskLike,
 } from './report-format';
 import { dayInfoLines } from './day-info';
 import { runDeparturePass, type DepEvent } from './departures';
-import { isOwnAlert, runEmailTriagePass } from './email-triage';
+import { runEmailTriagePass } from './email-triage';
+import { runPollActions } from './poll-actions';
 
 // ─── Reuse compiled tool logic from ../dist (runtime require, not a TS import,
 //     so it sidesteps the services rootDir boundary). config.js loads .env. ───
@@ -43,6 +44,11 @@ const { rankTasks } = require(path.join(DIST, 'task-queue.js'));
 const { transitTools } = require(path.join(DIST, 'transit.js'));
 const { parseTimeInput, toLocalIso } = require(path.join(DIST, 'local-time.js'));
 const { HABIT_POLL_PREFIX, MAX_POLL_OPTIONS, pollOption } = require(path.join(DIST, 'habit-poll.js'));
+// Polls whose ticks act: tasks, mail clean-up, booking time for tasks that keep slipping.
+const { sendActionPoll, whatsAppIsDown } = require(path.join(DIST, 'action-polls.js'));
+const { sendMailReport, offerUnsubscribe } = require(path.join(DIST, 'mail-cleanup.js'));
+const { trashMail, restoreMail, unsubscribe } = require(path.join(DIST, 'mailbox.js'));
+const { findFocusSlots, bookFocusSlot, unbookFocusSlot } = require(path.join(DIST, 'planner.js'));
 // music_alarm re-enabled 2026-08-06 (spotifyd brought back up).
 const { spotifyTools } = require(path.join(DIST, 'spotify.js'));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -51,7 +57,7 @@ const { sendWhatsAppText, sendWhatsAppPoll } = require(path.join(DIST, 'whatsapp
 const { getCalendarClient } = require(path.join(DIST, 'google-auth.js'));
 // Google Tasks mirror: the briefing pulls phone-side completions before reading the queue.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { reconcileGoogleTasks } = require(path.join(DIST, 'google-tasks.js'));
+const { reconcileGoogleTasks, syncTaskToGoogle } = require(path.join(DIST, 'google-tasks.js'));
 // Channel watchdog: probe WhatsApp (primary) health, alert out of band if down.
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { checkWhatsAppHealth } = require(path.join(DIST, 'channel-health.js'));
@@ -252,24 +258,14 @@ async function currentQueue(dateStr: string): Promise<TaskLike[]> {
 async function buildMorningBriefing(dateStr: string): Promise<string> {
     const ranked = await currentQueue(dateStr);
     const [events, info] = await Promise.all([getDayEvents(dateStr), dayInfoLines(dateStr, config.city)]);
-    return morningMessage({ name: OWNER_NAME, date: dateStr, tz: TZ, info, events, ranked });
+    const tasksInPoll = !whatsAppIsDown() && pollTasks(ranked, dateStr).length > 0
+        && storage.getEnabledSchedules().some((s: any) => s.job === 'task_poll');
+    return morningMessage({ name: OWNER_NAME, date: dateStr, tz: TZ, info, events, ranked, tasksInPoll });
 }
 
 async function buildEveningReview(): Promise<string> {
     const tomorrow = storage.dateOffsetStr(1);
     return eveningMessage({ tomorrow, tz: TZ, events: await getDayEvents(tomorrow), tasks: storage.getPendingTasks('active') });
-}
-
-/** New unread mail since yesterday, without what triage already told the owner about. */
-async function buildEmailDigest(): Promise<string | null> {
-    const accounts = await fetchUnreadEmails({ sinceHours: 24, limitPerAccount: 50 });
-    const own = ownAddresses();
-    const mails = accounts.filter((a: any) => a.status === 'ok').flatMap((a: any) => {
-        const told = storage.getToldEmailKeys(a.account, a.emails.map((e: any) => e.messageKey));
-        return a.emails.filter((e: any) => !told.has(e.messageKey) && !isOwnAlert(e, own));
-    });
-    const names: Record<string, string> = { personal: 'המייל האישי', university: 'האוניברסיטה' };
-    return mailMessage(mails, accounts.filter((a: any) => a.status === 'error').map((a: any) => names[a.account] || a.account));
 }
 
 function buildWeeklyRecap(dateStr: string): string {
@@ -305,6 +301,39 @@ async function sendHabitPoll(dateStr: string): Promise<string> {
     return await sendWhatsAppPoll(`${HABIT_POLL_PREFIX} · ${shortDay(dateStr)}`, options) ? 'sent' : 'error';
 }
 
+/** Today's tasks as a poll. A failed send returns them as text, so they are never just missing. */
+async function sendTaskPoll(dateStr: string): Promise<{ status: string; message: string | null }> {
+    if (whatsAppIsDown()) return { status: 'skipped_whatsapp_down', message: null }; // the briefing had them as text
+    const ranked = await currentQueue(dateStr);
+    const tasks = pollTasks(ranked, dateStr);
+    if (!tasks.length) return { status: 'skipped_empty', message: null };
+    const left = ranked.filter((t: any) => t.state !== 'waiting').length - tasks.length;
+    const sent = await sendActionPoll('task', `🎯 המשימות של היום · ${shortDay(dateStr)}${left > 0 ? ` · ועוד ${left} פתוחות` : ''}`,
+        tasks.map(t => ({ label: pollTaskLabel(t, dateStr), ref: { id: t.id } })), 'עוד לא');
+    return { status: 'sent', message: sent ? null : taskListMessage(tasks, dateStr) };
+}
+
+/** Sunday: offer a free focus-hours slot for each task that keeps being put off. */
+async function sendFocusPoll(dateStr: string): Promise<string> {
+    if (whatsAppIsDown()) return 'skipped_whatsapp_down';
+    const slipping = (await currentQueue(dateStr)).filter(t => (t.rollover_count || 0) >= CHRONIC_ROLLOVER_THRESHOLD).slice(0, 5);
+    if (!slipping.length) return 'skipped_empty';
+    const slots = await findFocusSlots(slipping, dateStr);
+    if (!slots.length) return 'skipped_empty';
+    return await sendActionPoll('focus', '🗓️ אלה נדחות שוב ושוב. לשבץ ביומן?',
+        slots.map((s: any) => ({ label: `${clip(s.title, 60)} · ${shortDay(s.date)}, ${s.start}–${s.end}`, ref: s }))) ? 'sent' : 'error';
+}
+
+/** Every four weeks: which mailing lists to leave. */
+const K_UNSUB_LAST = 'unsubscribe.last_poll_at';
+async function sendUnsubscribePoll(): Promise<string> {
+    if (Date.now() - num(K_UNSUB_LAST) < 28 * 86_400_000 - 3_600_000) return 'skipped_empty';
+    if (whatsAppIsDown()) return 'skipped_whatsapp_down';
+    const r = await offerUnsubscribe();
+    if (r.status !== 'error') storage.setSetting(K_UNSUB_LAST, String(Date.now()));
+    return ({ sent: 'sent', none: 'skipped_empty', error: 'error' } as Record<string, string>)[r.status];
+}
+
 // ─── Job dispatch. Returns { status, message } ────────────────────────
 
 async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: string | null }> {
@@ -322,6 +351,12 @@ async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: s
         }
         case 'habit_poll':
             return { status: await sendHabitPoll(n.dateStr), message: null };
+        case 'task_poll':
+            return sendTaskPoll(n.dateStr);
+        case 'focus_poll':
+            return { status: await sendFocusPoll(n.dateStr), message: null };
+        case 'unsubscribe_poll':
+            return { status: await sendUnsubscribePoll(), message: null };
         case 'morning_briefing':
             return { status: 'sent', message: await buildMorningBriefing(n.dateStr) };
         case 'evening_review':
@@ -339,8 +374,11 @@ async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: s
             return { status: msg ? 'sent' : 'skipped_empty', message: msg };
         }
         case 'email_digest': {
-            const msg = await buildEmailDigest();
-            return { status: msg ? 'sent' : 'skipped_empty', message: msg };
+            const r = await sendMailReport(shortDay(n.dateStr));
+            // Marked as reported only once everything reached him; otherwise it's in the next report.
+            if (r.text && !(await notifyOwner('Astra: email_digest', r.text)).delivered) return { status: 'error', message: null };
+            r.commit();
+            return { status: r.polls || r.text ? 'sent' : 'skipped_empty', message: null };
         }
         // RE-ENABLED 2026-08-06 alongside the manage_music chat tool: spotifyd is
         // back up (it had only been stopped, never uninstalled). Without this case
@@ -804,6 +842,48 @@ async function remindersTimer(): Promise<void> {
     }
 }
 
+// ─── Ticks in action polls (poll-actions.ts) ──────────────────────────
+
+const POLL_TICK_MS = 15_000;
+const POLL_MAX_AGE_MS = 30 * 86_400_000;
+let polling = false;
+
+async function pollActionsTimer(): Promise<void> {
+    if (polling) return;
+    polling = true;
+    try {
+        await runPollActions({
+            polls: () => storage.getVotedPolls(Date.now() - POLL_MAX_AGE_MS),
+            save: storage.savePollApplied,
+            now: () => Date.now(),
+            notify: text => notifyOwner('Astra: poll', text),
+            completeTask: async id => {
+                const t = storage.getTaskById(id);
+                if (!t) return 'gone';
+                if (t.status === 'Completed') return 'already';
+                storage.completeTask(id);
+                await syncTaskToGoogle(id);
+                return 'done';
+            },
+            reopenTask: async id => { if (storage.reopenTask(id)) await syncTaskToGoogle(id); },
+            trash: trashMail,
+            restore: restoreMail,
+            unsubscribe,
+            book: async slot => {
+                if (storage.getTaskById(slot.task_id)?.status !== 'Pending') return { ok: false, reason: 'המשימה כבר סגורה' };
+                const r = await bookFocusSlot(slot);
+                if (r.ok) await syncTaskToGoogle(slot.task_id);
+                return r;
+            },
+            unbook: unbookFocusSlot,
+        });
+    } catch (err: any) {
+        console.error('[Polls] error —', String(err?.message || err).slice(0, 200));
+    } finally {
+        polling = false;
+    }
+}
+
 // ─── "Time to leave" (departures.ts) ──────────────────────────────────
 
 const DEPARTURE_TICK_MS = 5 * 60_000;
@@ -879,6 +959,8 @@ void tick();
 setInterval(() => { void tick(); }, TICK_MS);
 void remindersTimer();
 setInterval(() => { void remindersTimer(); }, REMINDER_TICK_MS);
+void pollActionsTimer();
+setInterval(() => { void pollActionsTimer(); }, POLL_TICK_MS);
 if (config.googleMapsApiKey && config.homeAddress) {
     void departuresTimer();
     setInterval(() => { void departuresTimer(); }, DEPARTURE_TICK_MS);

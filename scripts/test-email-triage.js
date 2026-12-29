@@ -110,7 +110,7 @@ async function main() {
     });
 
     log('\nFull pass (stubbed mailbox, model and WhatsApp; real SQLite)');
-    await test('NO is stored silently, as metadata only', async () => {
+    await test('NO is stored silently, without the body', async () => {
         const { deps, sent } = makeDeps({
             fetchUnread: fetching([mail('p1', 'news@x.example', 'News', 'BODY-SECRET')]),
             generate: async () => JSON.stringify([verdict(0, false)]),
@@ -120,7 +120,7 @@ async function main() {
         assert.strictEqual(r.classified, 1);
         const stored = row('p1');
         assert.strictEqual(stored.alert_status, 'none');
-        assert.strictEqual(stored.summary, null);
+        assert.strictEqual(stored.summary, 'summary 0', 'kept for the daily mail report');
         assert.ok(!JSON.stringify(stored).includes('BODY-SECRET'));
     });
     await test('YES sends one combined alert with summary and proposed action', async () => {

@@ -186,6 +186,59 @@ async function fetchDayEvents(dateStr: string): Promise<{ busy: Busy[]; allDay: 
     return { busy: mergeBusy(busy), allDay, taskIds };
 }
 
+export interface FocusSlot { task_id: string; title: string; date: string; start: string; end: string }
+
+/** One free slot inside the focus hours for each task, at most one a day, Sunday-Thursday, from `from`. */
+export async function findFocusSlots(tasks: TaskRow[], from: string, days = 5): Promise<FocusSlot[]> {
+    const out: FocusSlot[] = [];
+    const dates = Array.from({ length: days }, (_, i) => new Date(Date.parse(`${from}T12:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10))
+        .filter(d => new Date(`${d}T12:00:00Z`).getUTCDay() <= 4);
+    const agendas = await Promise.all(dates.map(fetchDayEvents));
+    const booked = new Set(agendas.flatMap(a => [...a.taskIds]));
+    const usedDays = new Set<string>();
+    for (const { task, minutes } of rankTasks(tasks, from)) {
+        if (booked.has(task.id)) continue;
+        for (const [i, date] of dates.entries()) {
+            if (usedDays.has(date) || (task.deadline && date > task.deadline)) continue;
+            let start = config.focusHours.start * 60;
+            if (date === todayStr()) start = Math.max(start, Math.ceil((localMinutesOf(new Date().toISOString()) + 30) / 30) * 30);
+            // Keep a break next to meetings, and start on a quarter hour.
+            const busy = mergeBusy(agendas[i].busy.map(x => ({ ...x, start: x.start - BREAK_MIN, end: x.end + BREAK_MIN })));
+            const at = freeSlots(start, config.focusHours.end * 60, busy).map(s => ({ start: Math.ceil(s.start / 15) * 15, end: s.end })).find(s => s.end - s.start >= minutes);
+            if (!at) continue;
+            out.push({ task_id: task.id, title: task.title, date, start: hhmm(at.start), end: hhmm(at.start + minutes) });
+            usedDays.add(date);
+            break;
+        }
+    }
+    return out;
+}
+
+/** Book one proposed slot. Refuses if something else was scheduled there meanwhile. */
+export async function bookFocusSlot(s: FocusSlot): Promise<{ ok: true; event_id: string } | { ok: false; reason: string }> {
+    const mins = (t: string) => parseHHMM(t, 0);
+    if (`${s.date}T${s.start}` <= `${todayStr()}T${hhmm(localMinutesOf(new Date().toISOString()))}`) return { ok: false, reason: 'השעה כבר עברה' };
+    const { busy } = await fetchDayEvents(s.date);
+    if (busy.some(x => x.start < mins(s.end) && x.end > mins(s.start))) return { ok: false, reason: 'השעה כבר תפוסה' };
+    const res = await getCalendarClient().events.insert({
+        calendarId: config.calendarId,
+        requestBody: {
+            summary: `${s.task_id} ${s.title}`, description: PLAN_EVENT_NOTE, colorId: '3',
+            start: { dateTime: `${s.date}T${s.start}:00`, timeZone: TIMEZONE }, end: { dateTime: `${s.date}T${s.end}:00`, timeZone: TIMEZONE },
+        },
+    });
+    updateTask(s.task_id, { plannedDate: s.date, state: 'planned' });
+    return { ok: true, event_id: res.data.id! };
+}
+
+export async function unbookFocusSlot(eventId: string): Promise<void> {
+    try {
+        await getCalendarClient().events.delete({ calendarId: config.calendarId, eventId });
+    } catch (e: any) {
+        if (![404, 410].includes(e?.code ?? e?.response?.status)) throw e;
+    }
+}
+
 export const plannerTools = {
     plan_day: {
         name: 'plan_day',

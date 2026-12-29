@@ -23,6 +23,8 @@
  * No restart needed afterwards: the fetcher reads the token on every call.
  *
  *   node scripts/gmail-huji-auth.js            # run the consent flow
+ *   node scripts/gmail-huji-auth.js --allow-delete   # same, but Astra may move mail to Trash when
+ *                                                    # you tick it in a poll (add gmail.modify in step 2)
  *   node scripts/gmail-huji-auth.js --check    # confirm the token works (counts only)
  */
 'use strict';
@@ -35,7 +37,10 @@ const { google } = require('googleapis');
 const { config } = require(path.join(__dirname, '..', 'dist', 'config.js'));
 const { oauthClientPath } = config.googleTasks;
 const { tokenPath, domain } = config.gmailAccounts.university;
-const SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+// --allow-delete: gmail.modify, the narrowest scope Google offers that can move mail to Trash. It would
+// also allow sending; Astra has no code that sends mail through it.
+const ALLOW_DELETE = process.argv.includes('--allow-delete');
+const SCOPE = `https://www.googleapis.com/auth/gmail.${ALLOW_DELETE ? 'modify' : 'readonly'}`;
 
 function loadClient(redirectUri) {
     if (!fs.existsSync(oauthClientPath)) {

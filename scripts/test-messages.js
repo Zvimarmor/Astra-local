@@ -38,7 +38,6 @@ const today = s.todayStr();
     m = F.morningMessage({ ...base, ranked: [task('מחר', { planned_date: '2026-12-31' }), task('ממתין', { state: 'waiting' })] });
     ok(m.includes('אין משימות להיום') && !m.includes('ממתין'), 'future and waiting tasks are not today', m);
     ok(F.clip('א'.repeat(100)).length === 60, 'long titles are cut');
-    ok(F.mailMessage([], []) === null && F.mailMessage([], ['האוניברסיטה']).includes('לא הצלחתי'), 'mail: silent when empty, says when a box failed');
     ok(F.staleMessage(Array.from({ length: 7 }, () => task('x'))).includes('ועוד 2'), 'stale list is capped');
 
     log('\nweather and Shabbat');
@@ -103,7 +102,6 @@ const today = s.todayStr();
     r = await I.add_invite.execute({ invite_id: pend[1].id });
     const added = s.getPendingTasks('all').find(t => t.title === p.deadline.title);
     ok(r.status === 'success' && added && added.deadline === p.deadline.date, 'yes → a task with that deadline', r);
-    ok(s.getToldEmailKeys('u', ['k', 'k2', 'other']).size === 2, 'the 17:00 mail message leaves these out');
 
     log('\nhabits poll');
     s.addHabit('מדיטציה', 'daily'); s.addHabit('לכתוב ביומן', 'daily'); s.addHabit('ריצה ארוכה', 'weekly');
