@@ -1,3 +1,8 @@
+---
+name: notes
+description: "Second-brain notes in the vault (manage_notes): save, find, link or delete a note. תרשמי לי הערה, מה כתבתי על."
+---
+
 # Notes / Second Brain Skill
 
 ## When to Activate

@@ -1,3 +1,8 @@
+---
+name: help
+description: "What can Astra do: /tools, /help, מה את יודעת לעשות, what can you do. Call assistant_utils action=help and send it verbatim."
+---
+
 # Help / Capabilities Skill
 
 ## When to Activate

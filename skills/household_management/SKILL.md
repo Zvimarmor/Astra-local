@@ -1,3 +1,8 @@
+---
+name: household_management
+description: "Shared apartment of Zvi and Michal (manage_household): house expenses and bills, מי חייב למי, approvals (מאשר/ת), transfers, and the house shopping list (תוסיפי לרשימה, קניתי)."
+---
+
 # Household Management Skill
 
 Zvi (צבי) and Michal (מיכל) share an apartment. This skill covers their shared expenses, who owes

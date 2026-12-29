@@ -1,3 +1,8 @@
+---
+name: projects
+description: "Bigger goals with several tasks (manage_projects): פרויקט, מבחן, מטרה, breaking a goal into steps, progress on a goal."
+---
+
 # Projects / Missions Skill
 
 A **project** (the user often says "mission", or in Hebrew "משימה גדולה" / "פרויקט") is a named

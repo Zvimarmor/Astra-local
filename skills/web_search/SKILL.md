@@ -1,3 +1,8 @@
+---
+name: web_search
+description: "Searching the web (web_search, web_fetch): news, weather, prices, facts. Snippets are rarely enough: fetch the page."
+---
+
 # Web Search Skill
 
 ## When to Activate

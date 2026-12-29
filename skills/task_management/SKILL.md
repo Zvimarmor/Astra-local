@@ -1,3 +1,8 @@
+---
+name: task_management
+description: "Tasks (manage_tasks, plan_day): read before setting dates (planned_date vs deadline), planning a day, filling free time, waiting or recurring tasks. A plain list, add or complete doesn't need it."
+---
+
 # Task Management Skill
 
 ## When to Activate
@@ -160,6 +165,8 @@ phone. It is automatic and bi-directional — there is no sync action to call:
    - 🔄 Recurring
 5. When listing tasks, format them as a numbered list with priority indicators.
 6. If the user mentions multiple tasks in one message, add ALL of them (one `manage_tasks` call each).
+   If it returns `status="ambiguous"`, nothing was changed: show the candidates, ask which one, and call
+   again with that id.
 7. If a tool returns an error, report it honestly — never claim success on failure.
 8. Recurring-task generation, the daily rollover and proactive reminders are handled by the
    background scheduler service (deterministic, no model involvement). Don't try to "send"

@@ -1,3 +1,8 @@
+---
+name: spotify
+description: "Music on the Mac (manage_music): תנגני, play, pause, volume, what's playing, and music alarms (תעירי אותי עם)."
+---
+
 # Spotify / Music Control Skill
 
 ## When to Activate
