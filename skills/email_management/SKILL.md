@@ -11,7 +11,7 @@ description: "Email (manage_email): מה קורה במייל, reading or draftin
 - User wants to **read** a specific email: "מה כתוב במייל של דנה", "read the email from the dean"
 - User wants to **answer** an email: "תנסחי תשובה", "תעני לו ש…", "draft a reply"
 - User responds to an urgent-email alert that Astra sent them.
-- User answers an invitation question ("תרצה שנוסיף את האירוע ליומן?"): "כן", "כן 1, 3", "לא", "תוסיפי".
+- User answers "להוסיף ליומן?" / "להוסיף כמשימה?": "כן", "כן 1, 3", "לא", "תוסיפי".
 
 ## Tool
 
@@ -78,10 +78,12 @@ an event within 48 hours. You don't run it. Everything else it stores silently. 
 quiet hours (night and Shabbat). When the user replies to an alert, find the email with `list` (it may
 already be read) and continue with the drafting flow.
 
-## Invitations: ask, then add only on yes
+## Invitations and deadlines: ask, then add only on yes
 
-The background job also spots event invitations in new mail and asks on WhatsApp: "📅 היי, תרצה שנוסיף
-את האירוע הזה ליומן?", with the details. When the user answers:
+The background job also finds event invitations and personal deadlines (a form, a scholarship, a bill)
+in new mail, and asks on WhatsApp "להוסיף ליומן?" / "להוסיף כמשימה?" / "להוסיף?". `add_invite` handles
+both kinds: `kind="event"` goes to the calendar, `kind="deadline"` becomes a task with that deadline.
+When the user answers:
 1. Call `manage_email(action="invites")` to get the open invitations and their `invite_id`s.
 2. A plain "כן" / "כן לכולן" means only the invitations with `in_latest_question: true` → `add_invite`
    for each of those. "כן 1, 3" → the numbers in the question, which are those same ones in order.

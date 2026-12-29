@@ -80,3 +80,11 @@ export async function sendWhatsAppMedia(mediaPath: string, target?: string, capt
     if (caption) args.push('--message', caption);
     return ocSend(args);
 }
+
+/** Send a multiple-choice poll (2-12 options) to the owner. Returns success. */
+export async function sendWhatsAppPoll(question: string, options: string[]): Promise<boolean> {
+    const to = resolveTarget();
+    if (!to) return false;
+    return ocSend(['message', 'poll', '--channel', 'whatsapp', '--account', config.whatsapp.account, '--target', to,
+        '--poll-question', question, '--poll-multi', ...options.flatMap(o => ['--poll-option', o])]);
+}

@@ -1,4 +1,4 @@
-import { b, compose } from './report-format';
+import { b, clip as cutLine, compose, shortDay } from './report-format';
 
 /**
  * Email triage — decides which new unread mail is worth interrupting the owner for.
@@ -41,6 +41,8 @@ export interface Classification {
     unclassified?: boolean;
     /** An event the recipient is invited to, if any (structurally valid; future-checked in the pass). */
     invitation?: Invitation | null;
+    /** Something to submit, register for or pay by a date; offered as a task. */
+    deadline?: Invitation | null;
 }
 
 export interface Invitation {
@@ -84,7 +86,7 @@ export interface TriageDeps {
 }
 
 const LIMIT_PER_ACCOUNT = 50;
-const OUTPUT_TOKENS_PER_EMAIL = 300; // incl. the optional invitation object
+const OUTPUT_TOKENS_PER_EMAIL = 360; // incl. the optional invitation and deadline objects
 const FIELD_MAX = 300;
 const FAIL_STREAK_KEY = 'email_triage_fail_streak';
 const FAIL_NOTICE_KEY = 'email_triage_fail_notified';
@@ -103,8 +105,10 @@ Both are false for: newsletters, marketing and sales (even "ends tonight"), prom
 
 invitation: is the recipient invited to attend a specific event with a known date, at any time in the future (not limited to 48 hours)? Yes for: a personal invitation, a meeting or calendar invite, a job interview, a party or ceremony, and a talk, seminar or event of their own university, department, lab or workplace. No for: commercial marketing and sales webinars, company newsletters, mass promotions (including retreats, courses and workshops advertised to a mailing list), job or gig offers, application and submission deadlines, and events already past. Resolve relative dates ("מחר", "next Tuesday") from the current time and the email's received date. If there is no clear date, it is not an invitation.
 
+deadline: does the email give a specific future date by which the recipient would have to submit, register, apply, reply or pay, for something relevant to them personally? Yes for: a university or work assignment, form or document; a scholarship, fellowship, grant, course or conference call sent by their own university or workplace; a bill or renewal in their name. No for: marketing offers and sales, job ads, petitions, and dates already past. The title is the action to take, in the email's language, e.g. "להגיש מועמדות למלגת עזריאלי". If there is no clear date, there is no deadline.
+
 Output only a JSON array with one object per email, nothing else:
-{"id": <number>, "needs_action": <true|false>, "event_soon": <true|false>, "event_time": "<when, in Hebrew, or empty>", "summary": "<one short Hebrew sentence: what this is>", "proposed_action": "<one short Hebrew sentence: the concrete next step for the recipient; required whenever either flag is true, e.g. confirm attendance, add it to the calendar, reply by a given time. Empty only when both flags are false>", "invitation": null or {"title": "<short event title, in the email's language>", "date": "YYYY-MM-DD", "start": "HH:MM or empty if unknown/all day", "end": "HH:MM or empty", "location": "<place or link, or empty>"}}`;
+{"id": <number>, "needs_action": <true|false>, "event_soon": <true|false>, "event_time": "<when, in Hebrew, or empty>", "summary": "<one short Hebrew sentence: what this is>", "proposed_action": "<one short Hebrew sentence: the concrete next step for the recipient; required whenever either flag is true, e.g. confirm attendance, add it to the calendar, reply by a given time. Empty only when both flags are false>", "invitation": null or {"title": "<short event title, in the email's language>", "date": "YYYY-MM-DD", "start": "HH:MM or empty if unknown/all day", "end": "HH:MM or empty", "location": "<place or link, or empty>"}, "deadline": null or {"title": "<short action>", "date": "YYYY-MM-DD", "start": "HH:MM or empty"}}`;
 
 /** Astra's own alert emails land in the inbox she triages. Classifying them made a loop:
  *  each alert produced another "urgent" mail or a repeat of the same invitation. */
@@ -150,6 +154,7 @@ export function parseClassifications(raw: string, batchSize: number): Map<number
             summary: clip(item.summary),
             proposed_action: clip(item.proposed_action),
             invitation: parseInvitation(item.invitation),
+            deadline: parseInvitation(item.deadline),
         });
     }
     return out;
@@ -176,26 +181,21 @@ export function isUpcomingInvitation(inv: Invitation, today: string): boolean {
     return inv.date >= today && inv.date <= yearAhead;
 }
 
-function hebrewDay(date: string): string {
-    return new Date(`${date}T12:00:00Z`).toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
-}
-
 export function inviteWhen(r: { event_date: string; start_time: string | null; end_time: string | null }): string {
-    const day = hebrewDay(r.event_date);
-    if (!r.start_time) return `${day} (כל היום)`;
-    return r.end_time ? `${day} · ${r.start_time}–${r.end_time}` : `${day} · ${r.start_time}`;
+    return `${shortDay(r.event_date)}${r.start_time ? `, ${r.start_time}` : ''}`;
 }
 
-/** "Hey, want me to add this to the calendar?" — one message for all new invitations. */
+/** One short question for all new invitations (→ calendar) and deadlines (→ task). */
 export function formatInviteQuestion(rows: any[]): string {
     const many = rows.length > 1;
-    const L: string[] = [many ? `📅 היי, קיבלת ${rows.length} הזמנות לאירועים. תרצה שנוסיף אותן ליומן?` : '📅 היי, תרצה שנוסיף את האירוע הזה ליומן?'];
+    const deadlines = rows.filter(r => r.kind === 'deadline').length;
+    const L = [b(many ? 'להוסיף?' : deadlines ? 'להוסיף כמשימה?' : 'להוסיף ליומן?')];
     rows.forEach((r, i) => {
-        L.push('', `${many ? `${i + 1}. ` : ''}${b(r.title)}`, `🗓️ ${inviteWhen(r)}`);
-        if (r.location) L.push(`📍 ${r.location}`);
-        L.push(`✉️ מתוך מייל מ${r.sender || 'שולח לא ידוע'}`);
+        const when = `${r.kind === 'deadline' ? 'עד ' : ''}${inviteWhen(r)}`;
+        L.push(`${r.kind === 'deadline' ? '📌' : '📅'} ${many ? `${i + 1}. ` : ''}${cutLine(r.title, 80)} · ${when}${r.location ? ` · ${cutLine(r.location, 40)}` : ''}`);
     });
-    L.push('', many ? 'ענה "כן" (לכולן) או "כן 1, 3", ואוסיף.' : 'ענה "כן" ואוסיף.');
+    if (!many) L.push(`(במייל מ-${cutLine(String(rows[0].sender || 'שולח לא ידוע').replace(/<[^>]*>/g, ''), 30)})`);
+    L.push(many ? '"כן" לכולם, או "כן 1, 3"' : 'ענה כן או לא');
     return compose(L);
 }
 
@@ -254,17 +254,17 @@ export async function classifyEmails(emails: TriageEmail[], deps: TriageDeps): P
     return out;
 }
 
-const LABELS: Record<string, string> = { personal: 'אישי', university: 'אוניברסיטה' };
+const BOXES: Record<string, string> = { personal: 'אישי', university: 'אוניברסיטה' };
 
 export function formatAlert(rows: any[]): string {
-    const L: string[] = [`🚨 ${b(rows.length === 1 ? 'מייל שדורש תשומת לב' : `${rows.length} מיילים שדורשים תשומת לב`)}`];
+    const L: string[] = [`🚨 ${b(rows.length === 1 ? 'מייל חשוב' : `${rows.length} מיילים חשובים`)}`];
     for (const r of rows) {
-        L.push('', `📧 ${b(LABELS[r.account] || r.account)} · ${r.sender}`, `נושא: ${r.subject}`);
-        if (r.summary) L.push(r.summary);
-        if (r.event_time) L.push(`🕒 ${r.event_time}`);
-        if (r.proposed_action) L.push(`👉 ${r.proposed_action}`);
+        const sender = cutLine(String(r.sender || '').replace(/<[^>]*>/g, '').replace(/"/g, ''), 30);
+        L.push('', `${b(sender || 'שולח לא ידוע')} (${BOXES[r.account] || r.account}): ${cutLine(r.summary || r.subject, 140)}`);
+        if (!r.summary || r.summary === UNCLASSIFIED.summary) L.push(`נושא: ${cutLine(r.subject, 80)}`);
+        const next = [r.event_time && `🕒 ${cutLine(r.event_time, 40)}`, r.proposed_action && `👉 ${cutLine(r.proposed_action, 100)}`].filter(Boolean);
+        if (next.length) L.push(next.join(' · '));
     }
-    L.push('', 'רוצה שננסח תשובה? כתוב לי כאן.');
     return compose(L);
 }
 
@@ -307,9 +307,17 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
                         title: inv.title, event_date: inv.date, start_time: inv.start, end_time: inv.end, location: inv.location,
                     });
                 }
-                // An invitation gets its own "add to calendar?" question; the urgent alert
+                const due = c.deadline && isUpcomingInvitation(c.deadline, today) && deps.recordInvite ? c.deadline : null;
+                if (due) {
+                    // Its own key: one mail can hold both an event and a deadline.
+                    deps.recordInvite!({
+                        account: e.account, message_key: `${e.messageKey}#deadline`, sender: e.from, subject: e.subject, kind: 'deadline',
+                        title: due.title, event_date: due.date, start_time: due.start, end_time: null, location: null,
+                    });
+                }
+                // An invitation or deadline gets its own "add it?" question; the urgent alert
                 // fires for it only if it also needs a decision, so nothing is said twice.
-                const alert = inv ? (c.needs_action === true || c.unclassified === true) : shouldAlert(c);
+                const alert = inv || due ? (c.needs_action === true || c.unclassified === true) : shouldAlert(c);
                 deps.record({
                     account: e.account,
                     message_key: e.messageKey,
@@ -378,7 +386,7 @@ async function trackFailures(failure: string, deps: TriageDeps): Promise<void> {
     if (streak < deps.failureNoticeAfter || deps.getSetting(FAIL_NOTICE_KEY, '0') === '1' || deps.quiet()) return;
     const sent = await deps.notify(
         'Astra: email triage is failing',
-        `⚠️ ${b('לא הצלחתי לבדוק מיילים דחופים בשעות האחרונות.')}\nעד שזה יסתדר לא תקבל התראות על מיילים, אז עדיף להציץ בתיבה בעצמך.\n\nשגיאה: ${failure}`,
+        `⚠️ ${b('אני לא מצליחה לבדוק מיילים')} כבר כמה שעות. עד שזה יסתדר כדאי להציץ בתיבה.\n(${failure.slice(0, 120)})`,
     );
     if (sent.delivered) deps.setSetting(FAIL_NOTICE_KEY, '1');
 }

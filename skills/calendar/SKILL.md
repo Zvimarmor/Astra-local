@@ -1,6 +1,6 @@
 ---
 name: calendar
-description: "Google Calendar (manage_calendar): read before adding or deleting an event, for the color rules (עינב, מילואים, exams) and the confirm-before-delete rule. Listing events doesn't need it."
+description: "Google Calendar (manage_calendar): read before adding, moving or deleting an event, for the color rules (עינב, מילואים, exams) and the confirm-before-delete rule. Listing events doesn't need it."
 ---
 
 # Calendar Skill
@@ -15,7 +15,10 @@ description: "Google Calendar (manage_calendar): read before adding or deleting 
 
 All calendar operations go through ONE tool: **`manage_calendar`**. Always pass an `action`.
 
-- `manage_calendar(action="list", max_results?)` — List upcoming events from Google Calendar (default 10).
+- `manage_calendar(action="list", from?, to?, query?, max_results?)` — List events. Default: the next 10. For a period pass
+  `from`/`to` as YYYY-MM-DD, both inclusive ("מה יש לי בשבוע הבא?" → next Sunday to Saturday).
+- `manage_calendar(action="update", event_id, start?, end?, summary?, location?, ...)` — Move, rename or edit. Pass only what
+  changes; a new `start` alone keeps the length. Never delete and re-add to move an event. `ambiguous` → ask which one.
 - `manage_calendar(action="add", summary, start, end, location?, description?, colorId?)` — Add an event. `start`/`end` are ISO datetimes, e.g. `2026-06-23T15:00:00`.
 - `manage_calendar(action="delete", event_id)` — Delete an event. `event_id` is either the `id` from `action="list"` or part of the event title.
 
@@ -42,6 +45,7 @@ All calendar operations go through ONE tool: **`manage_calendar`**. Always pass 
 
 ## Examples
 - "What's on my calendar?" → `manage_calendar(action="list", max_results=10)`
+- "תזיזי את הפגישה עם רוני ל-16:00" → `manage_calendar(action="update", event_id="רוני", start="2026-06-24T16:00:00")` (the event's own day)
 - "Add meeting tomorrow at 3pm" → `manage_calendar(action="add", summary="Meeting", start="2026-06-24T15:00:00", end="2026-06-24T16:00:00", colorId="9")`
 - "Add date night with Einav Friday 8pm" → `manage_calendar(action="add", summary="Date night with Einav", start="2026-06-26T20:00:00", end="2026-06-26T22:00:00", colorId="2")`
 - "Add reserve duty next Sunday" → `manage_calendar(action="add", summary="מילואים", start="2026-06-28T08:00:00", end="2026-06-28T18:00:00", colorId="10")`

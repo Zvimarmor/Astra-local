@@ -1,57 +1,35 @@
 /**
- * Hebrew report formatting — shared by every proactive report the scheduler sends.
+ * Hebrew formatting for every message the scheduler sends.
  *
- * WHY A SEPARATE MODULE:
- *   The briefing builders used to each roll their own English layout, so the
- *   morning briefing, the evening review and the weekly recap drifted apart and
- *   mixed English headers with Hebrew task titles. Everything user-facing now
- *   goes through these helpers, so a wording/emoji change lands in every report
- *   at once and the language stays 100% Hebrew.
+ * SHORT ON PURPOSE (2026-12-29, the owner's request: "short, clear and focused"). A scheduled
+ * message answers "what do I need to know now" and fits one phone screen: at most a few items,
+ * and a count of what was left out, so a cut list never looks complete. The full lists are one
+ * question away in chat. Don't grow these back into reports.
  *
- * PURE ON PURPOSE: no SQLite, no network. It takes plain rows and returns
- * strings, so the deterministic "no LLM in the loop" property of the scheduler
- * is preserved — nothing here can fail at runtime in a way that loses a report.
+ * PURE: no SQLite, no network. Plain rows in, strings out (scripts/test-messages.js).
  *
- * BIDI NOTE: task ids ("T7") and dates are LTR runs inside RTL text. They are
- * always placed inside parentheses at the END of a line, never at the start —
- * a line that *begins* with an LTR token renders with the bullet flipped to the
- * wrong side in WhatsApp. Keep it that way when editing.
+ * BIDI: a line must not BEGIN with an LTR token, or WhatsApp flips the bullet to the wrong side.
  */
-
-// ─── Small primitives ─────────────────────────────────────────────────
 
 /** WhatsApp bold (single asterisks — NOT markdown's double). */
 export const b = (s: string) => `*${s}*`;
 
 export const NIS = (n: number) => `${Math.round(n)} ₪`;
 
-/** Signed shekel amount, e.g. "+1,200 ₪" / "-340 ₪". */
 export function signedNIS(n: number): string {
     return `${n >= 0 ? '+' : '-'}${NIS(Math.abs(n))}`;
 }
 
-/** Hebrew priority label. Used for GROUP HEADERS, not per-task tags. */
-export const PRIORITY_HE: Record<string, string> = {
-    high: 'דחוף',
-    medium: 'בינוני',
-    low: 'רגיל',
-};
-
-export const PRIORITY_EMOJI: Record<string, string> = {
-    high: '🔴',
-    medium: '🟡',
-    low: '⚪',
-};
-
-export function priorityRank(priority: string): number {
-    return ({ high: 0, medium: 1, low: 2 } as Record<string, number>)[priority] ?? 1;
+/** Cut at a word, so a long title takes one line. */
+export function clip(s: string, max = 60): string {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    if (t.length <= max) return t;
+    const cut = t.slice(0, max - 1);
+    return `${(cut.lastIndexOf(' ') > max / 2 ? cut.slice(0, cut.lastIndexOf(' ')) : cut).trim()}…`;
 }
 
-/** "לפני 3 ימים" style suffix for an overdue date. */
 export function daysBetween(fromDateStr: string, toDateStr: string): number {
-    const a = new Date(`${fromDateStr}T12:00:00`).getTime();
-    const z = new Date(`${toDateStr}T12:00:00`).getTime();
-    return Math.round((z - a) / 86400000);
+    return Math.round((Date.parse(`${toDateStr}T12:00:00Z`) - Date.parse(`${fromDateStr}T12:00:00Z`)) / 86400000);
 }
 
 export function hebrewDays(n: number): string {
@@ -61,202 +39,150 @@ export function hebrewDays(n: number): string {
     return `${n} ימים`;
 }
 
-/** Hebrew month + year, e.g. "אוגוסט 2026". */
-export function hebrewMonth(dateStr: string, tz: string): string {
-    return new Date(`${dateStr}T12:00:00`).toLocaleDateString('he-IL', {
-        month: 'long', year: 'numeric', timeZone: tz,
-    });
+/** "יום ד׳ 30.12" */
+export function shortDay(dateStr: string): string {
+    const d = new Date(`${dateStr}T12:00:00Z`);
+    const wd = d.getUTCDay();
+    return `${wd === 6 ? 'שבת' : `יום ${'אבגדהו'[wd]}׳`} ${d.getUTCDate()}.${d.getUTCMonth() + 1}`;
 }
 
-/** Hebrew weekday + date, e.g. "יום שלישי, 18/08/2026". */
-export function hebrewDate(dateStr: string, tz: string): string {
-    return new Date(`${dateStr}T12:00:00`).toLocaleDateString('he-IL', {
-        weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric', timeZone: tz,
-    });
+export function hebrewMonth(dateStr: string): string {
+    return new Date(`${dateStr}T12:00:00Z`).toLocaleDateString('he-IL', { month: 'long', timeZone: 'UTC' });
 }
 
-// ─── Tasks ────────────────────────────────────────────────────────────
+const more = (n: number, what: string) => (n === 1 ? `ועוד אחת ${what}` : `ועוד ${n} ${what}`);
+
+// ─── Rows ─────────────────────────────────────────────────────────────
 
 export interface TaskLike {
     id: string;
     title: string;
     priority: string;
-    /** Hard external deadline. The ONLY thing that may be rendered red. */
+    /** Hard external deadline. The only thing that may be shown as missed. */
     deadline?: string | null;
-    /** Soft, self-assigned execution date. Rolls forward; never renders as late. */
     planned_date?: string | null;
     state?: string | null;
     rollover_count?: number | null;
-    estimated_minutes?: number | null;
-    project_name?: string | null;
-    date?: string;
-    /** @deprecated legacy mirror of COALESCE(deadline, planned_date). */
-    due_date?: string | null;
-    /** @deprecated legacy spelling. */
-    estimate_minutes?: number | null;
 }
 
-/** A task that has rolled this many times is chronically avoided, not merely late. */
+/** Rolled this many times = avoided, worth a mention. */
 export const CHRONIC_ROLLOVER_THRESHOLD = 3;
-
-/** "~30 דק׳" — only when an estimate exists. */
-function estimateSuffix(t: TaskLike): string {
-    const m = t.estimated_minutes ?? t.estimate_minutes;
-    return m ? ` ~${m} דק׳` : '';
-}
-
-/** "🔁 נדחתה 4 פעמים" — the rollover tail, only when it carries information. */
-function rolloverSuffix(t: TaskLike): string {
-    const n = t.rollover_count || 0;
-    if (n <= 0) return '';
-    if (n >= CHRONIC_ROLLOVER_THRESHOLD) return ` 🔁 נדחתה ${n} פעמים`;
-    return n === 1 ? ' 🔁 נדחתה מאתמול' : ` 🔁 נדחתה ${n} פעמים`;
-}
-
-/**
- * Split the pending queue into the sections a report should show.
- *
- * THE WHOLE POINT: `missed` (red) contains ONLY tasks that blew a real external
- * deadline, and it is meant to be almost always empty. Everything the user simply
- * hasn't got to yet lands in `rolling` (amber) — carried forward, not failed.
- * Before the deadline/planned split these were one pile, the pile was always red,
- * and a red list that is always long teaches you to stop reading it.
- */
-export interface QueueSplit {
-    missed: TaskLike[];
-    dueToday: TaskLike[];
-    rolling: TaskLike[];
-    chronic: TaskLike[];
-    rest: TaskLike[];
-}
-
-export function splitQueue(tasks: TaskLike[], todayStr: string): QueueSplit {
-    const taken = new Set<string>();
-    const claim = (rows: TaskLike[]) => { rows.forEach(t => taken.add(t.id)); return rows; };
-
-    const missed = claim(tasks.filter(t => t.deadline && t.deadline < todayStr));
-    const dueToday = claim(tasks.filter(t => !taken.has(t.id) && t.deadline === todayStr));
-    const rolling = claim(tasks.filter(t => !taken.has(t.id) && t.state === 'rolled_over'));
-    const chronic = rolling.filter(t => (t.rollover_count || 0) >= CHRONIC_ROLLOVER_THRESHOLD);
-    const rest = tasks.filter(t => !taken.has(t.id) && t.state !== 'waiting');
-    return { missed, dueToday, rolling, chronic, rest };
-}
-
-/**
- * The amber block: work that came along from earlier days. Framed as "still with
- * us", never as failure — that framing is the behavioural half of the fix.
- */
-export function rollingBlock(rolling: TaskLike[], chronic: TaskLike[]): string[] {
-    if (!rolling.length) return [];
-    const out = [`🔁 ${b(`ממשיכות איתנו להיום (${rolling.length}):`)}`];
-    for (const t of rolling) out.push(taskLine(t));
-    if (chronic.length) {
-        out.push('', `⚠️ ${b(`נדחו ${CHRONIC_ROLLOVER_THRESHOLD} פעמים ומעלה (${chronic.length}) — שווה לפצל, להקטין או לוותר:`)}`);
-        for (const t of chronic) out.push(`• ${t.title} (${t.id})`);
-    }
-    return out;
-}
-
-/** The red block: missed HARD deadlines only. Should usually be empty. */
-export function missedDeadlineBlock(missed: TaskLike[], todayStr: string): string[] {
-    if (!missed.length) return [];
-    const out = [`🔴 ${b(`דד-ליינים שעברו (${missed.length}):`)}`];
-    for (const t of missed) {
-        const late = t.deadline ? daysBetween(t.deadline, todayStr) : 0;
-        out.push(taskLine(t, t.deadline ? ` (הדד-ליין היה ${t.deadline}, לפני ${hebrewDays(late)})` : ''));
-    }
-    return out;
-}
-
-/**
- * One task line. The id goes last, in parentheses (see BIDI NOTE above).
- * No priority tag here — priority is carried by the group header instead, which
- * keeps the lines short and stops every bullet repeating "בינוני".
- */
-export function taskLine(t: TaskLike, extra: string = ''): string {
-    const project = t.project_name ? ` · ${t.project_name}` : '';
-    return `• ${t.title}${estimateSuffix(t)}${rolloverSuffix(t)}${project}${extra} (${t.id})`;
-}
-
-/**
- * Every task, grouped under a Hebrew priority header. Deliberately has NO cap:
- * truncating with "…ועוד 4" was the single biggest complaint about the old
- * briefing — data silently vanished and the list stopped being trustworthy.
- * Compactness comes from grouping and short lines, not from dropping rows.
- */
-export function tasksByPriority(tasks: TaskLike[], indent = ''): string[] {
-    const out: string[] = [];
-    for (const p of ['high', 'medium', 'low']) {
-        const group = tasks.filter(t => (t.priority || 'medium') === p);
-        if (!group.length) continue;
-        out.push(`${indent}${PRIORITY_EMOJI[p]} ${b(PRIORITY_HE[p])} (${group.length}):`);
-        for (const t of group) out.push(`${indent}${taskLine(t)}`);
-    }
-    // Anything with an unexpected priority value still gets listed — never dropped.
-    const known = new Set(['high', 'medium', 'low']);
-    const rest = tasks.filter(t => !known.has(t.priority || 'medium'));
-    if (rest.length) {
-        out.push(`${indent}⚪ ${b('שונות')} (${rest.length}):`);
-        for (const t of rest) out.push(`${indent}${taskLine(t)}`);
-    }
-    return out;
-}
-
-// ─── Calendar ─────────────────────────────────────────────────────────
 
 export interface EventLike { title: string; start: string; all_day: boolean }
 
-export function eventTime(iso: string, tz: string): string {
-    return new Date(iso).toLocaleTimeString('en-GB', {
-        timeZone: tz, hour: '2-digit', minute: '2-digit',
-    });
+function eventTime(iso: string, tz: string): string {
+    return new Date(iso).toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit' });
 }
 
-/**
- * An event is "all day" when Google gave us a date-only start, and ALSO when it
- * lands exactly on midnight — some clients (and every imported/birthday-style
- * entry) produce a 00:00 dateTime. Both used to render as "00:00 — …", which
- * read like a 3am meeting.
- */
-export function isAllDay(e: EventLike, tz: string): boolean {
-    if (e.all_day) return true;
-    if (!e.start) return false;
-    return eventTime(e.start, tz) === '00:00';
+/** One line per event, all-day ones first. null = the calendar could not be read. */
+function agendaLines(events: EventLike[] | null, tz: string): string[] {
+    if (!events) return ['⚠️ לא הצלחתי לקרוא את היומן, כדאי להציץ בו.'];
+    // Some clients save all-day events as 00:00; showing that hour would look like a night meeting.
+    const allDay = (e: EventLike) => e.all_day || eventTime(e.start, tz) === '00:00';
+    return [
+        ...events.filter(allDay).map(e => `• ${clip(e.title)} (כל היום)`),
+        ...events.filter(e => !allDay(e)).sort((a, z) => Date.parse(a.start) - Date.parse(z.start)).map(e => `• ${eventTime(e.start, tz)} ${clip(e.title)}`),
+    ];
 }
 
-/**
- * Agenda block: all-day events first under their own header, then the timed
- * ones. `emptyText` is what to say when the day is clear.
- */
-export function agendaBlock(events: EventLike[], tz: string, header: string, emptyText: string): string[] {
-    const allDay = events.filter(e => isAllDay(e, tz));
-    const timed = events.filter(e => !isAllDay(e, tz))
-        .sort((a, z) => a.start.localeCompare(z.start));
+function deadlineNote(t: TaskLike, today: string): string {
+    if (!t.deadline) return '';
+    const d = daysBetween(today, t.deadline);
+    if (d < 0) return ` 🔴 הדד-ליין עבר לפני ${hebrewDays(-d)}`;
+    if (d === 0) return ' 📌 דד-ליין היום';
+    if (d === 1) return ' 📌 דד-ליין מחר';
+    return d <= 7 ? ` 📌 עד ${shortDay(t.deadline)}` : '';
+}
 
-    const out: string[] = [];
-    if (allDay.length) {
-        out.push(`📌 ${b('לאורך כל היום:')}`);
-        for (const e of allDay) out.push(`• ${e.title}`);
-        out.push('');
+// ─── Messages ─────────────────────────────────────────────────────────
+
+export const TOP_TASKS = 3;
+
+/**
+ * The morning message: the day's events and the three tasks that matter most.
+ * `ranked` = open tasks, most important first (tools/task-queue.ts). Missed and same-day
+ * deadlines always show, even past the limit of three.
+ */
+export function morningMessage(d: { name: string; date: string; tz: string; info: string[]; events: EventLike[] | null; ranked: TaskLike[] }): string {
+    const open = d.ranked.filter(t => t.state !== 'waiting');
+    const must = open.filter(t => t.deadline && t.deadline <= d.date);
+    const others = open.filter(t => !must.includes(t) && !(t.planned_date && t.planned_date > d.date));
+    const top = [...must, ...others.slice(0, Math.max(0, TOP_TASKS - must.length))];
+    const left = open.length - top.length;
+
+    const L = [`☀️ ${b(`בוקר טוב ${d.name}`)} · ${shortDay(d.date)}`, ...d.info, ''];
+    const agenda = agendaLines(d.events, d.tz);
+    L.push(...(agenda.length ? [`📅 ${b('ביומן')}`, ...agenda] : ['📅 היומן פנוי היום']), '');
+    if (top.length) {
+        L.push(`🎯 ${b('הכי חשוב היום')}`, ...top.map(t => `• ${clip(t.title)}${deadlineNote(t, d.date)}`));
+        if (left > 0) L.push(more(left, left === 1 ? 'פתוחה' : 'פתוחות'));
+    } else {
+        L.push('🎯 אין משימות להיום');
     }
-    out.push(`📅 ${b(header)}`);
-    if (!timed.length) out.push(allDay.length ? '• אין אירועים בשעות מוגדרות.' : `• ${emptyText}`);
-    else for (const e of timed) out.push(`• ${eventTime(e.start, tz)} — ${e.title}`);
-    return out;
+    return compose(L);
 }
 
-// ─── Money ────────────────────────────────────────────────────────────
+/** Tomorrow at a glance. The job is off; kept short in case it is ever turned on again. */
+export function eveningMessage(d: { tomorrow: string; tz: string; events: EventLike[] | null; tasks: TaskLike[] }): string {
+    const due = d.tasks.filter(t => t.deadline === d.tomorrow);
+    const agenda = agendaLines(d.events, d.tz);
+    return compose([`🌙 ${b('מחר')} · ${shortDay(d.tomorrow)}`, ...(agenda.length ? agenda : ['היומן פנוי']), ...due.map(t => `📌 ${clip(t.title)}`)]);
+}
+
+export function deadlineMessage(tasks: TaskLike[], today: string): string | null {
+    const due = tasks.filter(t => t.deadline && t.deadline <= today);
+    return due.length ? compose([`📌 ${b('דד-ליינים')}`, ...due.map(t => `• ${clip(t.title)}${deadlineNote(t, today)}`)]) : null;
+}
+
+export function staleMessage(stale: TaskLike[]): string | null {
+    if (!stale.length) return null;
+    const L = [`🧹 ${b('מחכות כבר 3 שבועות')}`, ...stale.slice(0, 5).map(t => `• ${clip(t.title)}`)];
+    if (stale.length > 5) L.push(more(stale.length - 5, stale.length === 6 ? 'נוספת' : 'נוספות'));
+    return compose([...L, '', 'למחוק, או לקבוע להן יום?']);
+}
+
+export interface HabitWeek { name: string; frequency: string; days: number }
+
+export function weeklyMessage(d: { today: string; completed: number; tasks: TaskLike[]; habits: HabitWeek[]; spent: number }): string {
+    const L = [`📈 ${b('השבוע שלך')}`, `✅ ${d.completed} משימות הושלמו · ${d.tasks.length} פתוחות`];
+    const active = d.habits.filter(h => h.days > 0);
+    if (active.length) L.push(`🔁 ${active.map(h => (h.frequency === 'daily' ? `${h.name} ${h.days}/7` : `${h.name} ✓`)).join(' · ')}`);
+    if (d.spent > 0) L.push(`💸 הוצאות: ${NIS(d.spent)}`);
+
+    const soon = d.tasks.filter(t => t.deadline && daysBetween(d.today, t.deadline) <= 7).sort((a, z) => a.deadline!.localeCompare(z.deadline!));
+    if (soon.length) L.push('', `📌 ${b('דד-ליינים השבוע')}`, ...soon.slice(0, 5).map(t => `• ${clip(t.title, 50)}${deadlineNote(t, d.today)}`));
+    const chronic = d.tasks.filter(t => (t.rollover_count || 0) >= CHRONIC_ROLLOVER_THRESHOLD)
+        .sort((a, z) => (z.rollover_count || 0) - (a.rollover_count || 0));
+    if (chronic.length) L.push('', `⏳ ${b('נדחות שוב ושוב')}`, ...chronic.slice(0, 3).map(t => `• ${clip(t.title, 50)} (${t.rollover_count} פעמים)`));
+    return compose(L);
+}
 
 export interface AlertLike { category: string; alert: string; spent: number; limit: number; percent: number }
 
-export function budgetAlertLines(alerts: AlertLike[]): string[] {
-    return alerts.map(a => {
-        const tag = a.alert === 'over' ? '🔴' : '🟡';
-        const note = a.alert === 'over'
-            ? `חריגה של ${NIS(a.spent - a.limit)}`
-            : `${a.percent}% מנוצל · נותרו ${NIS(a.limit - a.spent)}`;
-        return `${tag} ${a.category}: ${NIS(a.spent)} מתוך ${NIS(a.limit)} — ${note}`;
-    });
+export function budgetMessage(alerts: AlertLike[]): string | null {
+    if (!alerts.length) return null;
+    return compose([`💰 ${b('תקציב')}`, ...alerts.map(a => (a.alert === 'over'
+        ? `🔴 ${a.category}: חריגה של ${NIS(a.spent - a.limit)}`
+        : `🟡 ${a.category}: נשארו ${NIS(a.limit - a.spent)} מתוך ${NIS(a.limit)}`))]);
+}
+
+export function monthlyMoneyMessage(d: { date: string; income: number; expenses: number; categories: { category: string; total: number }[]; alerts: AlertLike[] }): string {
+    const L = [`💰 ${b(`הכספים של ${hebrewMonth(d.date)}`)}`, `נכנס ${NIS(d.income)} · יצא ${NIS(d.expenses)} · מאזן ${signedNIS(d.income - d.expenses)}`];
+    if (d.categories.length) L.push(`הכי הרבה: ${d.categories.slice(0, 3).map(c => `${c.category} ${NIS(c.total)}`).join(', ')}`);
+    const over = d.alerts.filter(a => a.alert === 'over');
+    if (over.length) L.push(`🔴 חריגה מהתקציב: ${over.map(a => a.category).join(', ')}`);
+    return compose(L);
+}
+
+/** New unread mail of the last day. Mail Astra already messaged about is filtered out before this. */
+export function mailMessage(mails: { from: string; subject: string }[], failed: string[]): string | null {
+    if (!mails.length && !failed.length) return null;
+    const sender = (f: string) => clip(f.replace(/<[^>]*>/g, '').replace(/"/g, '').trim() || f, 25);
+    const L: string[] = [];
+    if (mails.length) L.push(`📧 ${b(`${mails.length} מיילים חדשים היום`)}`, ...mails.slice(0, 5).map(m => `• ${sender(m.from)}: ${clip(m.subject, 50)}`));
+    if (mails.length > 5) L.push(`ועוד ${mails.length - 5}`);
+    for (const a of failed) L.push(`⚠️ לא הצלחתי לבדוק את תיבת ${a}`);
+    return compose(L);
 }
 
 /** Drops blank lines that collected at the seams between optional sections. */

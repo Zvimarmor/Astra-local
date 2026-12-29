@@ -1,6 +1,6 @@
 ---
 name: task_management
-description: "Tasks (manage_tasks, plan_day): read before setting dates (planned_date vs deadline), planning a day, filling free time, waiting or recurring tasks. A plain list, add or complete doesn't need it."
+description: "Tasks and timed reminders (manage_tasks, plan_day; תזכירי לי ב-18:00): read before setting dates (planned_date vs deadline), planning a day, filling free time, waiting or recurring tasks. A plain list, add or complete doesn't need it."
 ---
 
 # Task Management Skill
@@ -135,6 +135,16 @@ phone. It is automatic and bi-directional — there is no sync action to call:
   paused until then, but everything is still saved in Astra.
 - No `google_tasks` field on a `list` result = the mirror isn't set up on this machine (no token);
   only then say it isn't connected.
+
+### Reminders at an exact time
+A task has a day; a **reminder** pings on WhatsApp at an hour. If the user names a time ("תזכירי לי
+ב-18:00 להתקשר לאמא", "תזכירי לי בעוד 20 דקות"), use a reminder, not a task. No time ("תזכירי לי לקנות
+חלב") is a task.
+- `manage_tasks(action="set_reminder", title, remind_at | in_minutes, repeat?)`. `remind_at` is
+  `YYYY-MM-DDTHH:MM`, or `HH:MM` for the next time that hour comes. For "in X minutes/hours" use
+  `in_minutes`. `repeat`: `daily` or `weekly`.
+- `list_reminders`, `cancel_reminder(reminder_id)`. To move one, cancel it and set a new one.
+- Confirm in one line with the time the tool returned: "⏰ אזכיר לך היום ב-18:00: להתקשר לאמא".
 
 ### Recurring Tasks
 - `manage_tasks(action="add_recurring", title, frequency, priority?, day_of_week?, day_of_month?)` — Create a recurring template.

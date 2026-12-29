@@ -22,13 +22,14 @@
 
 import path from 'path';
 import {
-    b, NIS, signedNIS,
-    daysBetween, hebrewDays, hebrewMonth, hebrewDate,
-    taskLine, tasksByPriority, agendaBlock, budgetAlertLines, compose,
-    splitQueue, rollingBlock, missedDeadlineBlock, CHRONIC_ROLLOVER_THRESHOLD,
+    b, hebrewDays, shortDay,
+    morningMessage, eveningMessage, deadlineMessage, staleMessage, weeklyMessage,
+    budgetMessage, monthlyMoneyMessage, mailMessage,
     type EventLike, type TaskLike,
 } from './report-format';
-import { runEmailTriagePass } from './email-triage';
+import { dayInfoLines } from './day-info';
+import { runDeparturePass, type DepEvent } from './departures';
+import { isOwnAlert, runEmailTriagePass } from './email-triage';
 
 // ─── Reuse compiled tool logic from ../dist (runtime require, not a TS import,
 //     so it sidesteps the services rootDir boundary). config.js loads .env. ───
@@ -37,12 +38,15 @@ const DIST = path.join(__dirname, '..', 'dist');
 const { config } = require(path.join(DIST, 'config.js'));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const storage = require(path.join(DIST, 'storage.js'));
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { emailDigestTools } = require(path.join(DIST, 'email-digest.js'));
+// Ranking shared with plan_day, so the briefing and the chat agree on what matters.
+const { rankTasks } = require(path.join(DIST, 'task-queue.js'));
+const { transitTools } = require(path.join(DIST, 'transit.js'));
+const { parseTimeInput, toLocalIso } = require(path.join(DIST, 'local-time.js'));
+const { HABIT_POLL_PREFIX, MAX_POLL_OPTIONS, pollOption } = require(path.join(DIST, 'habit-poll.js'));
 // music_alarm re-enabled 2026-08-06 (spotifyd brought back up).
 const { spotifyTools } = require(path.join(DIST, 'spotify.js'));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { sendWhatsAppText } = require(path.join(DIST, 'whatsapp-send.js'));
+const { sendWhatsAppText, sendWhatsAppPoll } = require(path.join(DIST, 'whatsapp-send.js'));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { getCalendarClient } = require(path.join(DIST, 'google-auth.js'));
 // Google Tasks mirror: the briefing pulls phone-side completions before reading the queue.
@@ -209,10 +213,8 @@ async function notifyGuest(job: string, text: string): Promise<{ via: string; de
 // All wording/emoji/layout now lives in ./report-format so the morning
 // briefing, evening review and weekly recap cannot drift apart again.
 //
-// NO TRUNCATION: reports never print "…ועוד 4". A summary that hides rows is
-// a summary you have to double-check, which defeats the point. Long lists are
-// kept readable by grouping (priority headers), not by dropping data.
-
+// SHORT (2026-12-29): the owner asked for short, focused messages. Layout and limits live in
+// ./report-format; the builders here only gather the data.
 
 /** The given day's Google Calendar events. Never throws. null = the calendar could not be read
  *  (after one retry), which a report must say: "no events" would be a false all-clear. */
@@ -239,313 +241,68 @@ async function getDayEvents(dateStr: string, attempt = 1): Promise<EventLike[] |
     }
 }
 
-function agendaOrFailure(events: EventLike[] | null, header: string, emptyText: string): string[] {
-    if (events) return agendaBlock(events, TZ, header, emptyText);
-    return [`📅 ${b(header)}`, '• ⚠️ לא הצלחתי לקרוא את היומן כרגע, אז ייתכן שיש אירועים שלא מופיעים כאן.'];
-}
-
-/** Projects with a target date inside the horizon, as Hebrew lines. */
-function projectDeadlineLines(days: number = 7): string[] {
-    const projects = storage.getUpcomingProjectDeadlines(days);
-    if (!projects.length) return [];
-    const out = [`🎯 ${b('פרויקטים לקראת יעד:')}`];
-    for (const p of projects) {
-        const left = p.days_left === null ? ''
-            : p.days_left < 0 ? ` — באיחור של ${hebrewDays(Math.abs(p.days_left))}`
-            : p.days_left === 0 ? ' — היעד היום'
-            : ` — נותרו ${hebrewDays(p.days_left)}`;
-        out.push(`• ${p.name} (${p.done}/${p.total} הושלמו)${left}`);
-    }
-    return out;
-}
-
-/**
- * THE unified morning briefing — the single source of truth for the day.
- *
- * It deliberately absorbs what the separate 07:30 `deadline_watch` ping used to
- * say (overdue / due-today / project deadlines). Two notifications half an hour
- * apart, each holding half the picture, is clutter; the 07:30 schedule row is
- * disabled in SQLite as part of this change. buildDeadlineWatch() is still here
- * for on-demand use, but nothing schedules it by default.
- */
-async function buildMorningBriefing(dateStr: string): Promise<string> {
-    // Tasks ticked off in Google Tasks count as done before anything is listed
-    // (force: this runs once a day, the throttle is for the chat tools). It also
-    // pushes the 07:00 recurring tasks. Best-effort — it never throws, and with
-    // no OAuth token it is a no-op.
+/** Pull phone-side completions and roll the queue, then return open tasks, most important first. */
+async function currentQueue(dateStr: string): Promise<TaskLike[]> {
     const gt = await reconcileGoogleTasks(true);
     if (gt.completed.length) console.log(`[Scheduler] Google Tasks completed: ${gt.completed.join(', ')}`);
-    // Roll first, then read — otherwise the 08:00 briefing would describe
-    // yesterday's queue on any morning the 07:00 tick was missed.
     storage.ensureDailyRollover();
-    const allPending: TaskLike[] = storage.getPendingTasks('active');
-    const { missed, dueToday, rolling, chronic, rest } = splitQueue(allPending, dateStr);
-
-    const habits = storage.getHabits().filter((h: any) => h.last_logged_date !== dateStr);
-    const fin = storage.getFinancialOverview('month');
-    const alerts = storage.checkBudgetAlerts().filter((a: any) => a.alert !== 'ok');
-    const events = await getDayEvents(dateStr);
-
-    const L: string[] = [];
-    L.push(`☀️ ${b(`בוקר טוב ${OWNER_NAME}! סיכום יומי — ${dateStr}`)}`, `_${hebrewDate(dateStr, TZ)}_`, '');
-
-    // 📅 Agenda (all-day events get their own header — never "00:00 — …").
-    L.push(...agendaOrFailure(events, 'לו״ז להיום:', 'אין אירועים בלו״ז היום.'), '');
-
-    // ⏰ Deadlines — RED IS RARE NOW. Only a blown external deadline lands here;
-    // work the user simply hasn't reached yet gets the amber rolling block below.
-    // That separation is the point of the whole rolling-queue change: an alarm
-    // that fires every morning is not an alarm.
-    const projLines = projectDeadlineLines(7);
-    if (missed.length || dueToday.length || projLines.length) {
-        L.push(`⏰ ${b('דד-ליינים ומשימות קריטיות:')}`);
-        L.push(...missedDeadlineBlock(missed, dateStr));
-        if (dueToday.length) {
-            L.push(`📌 ${b('דד-ליין היום')} (${dueToday.length}):`);
-            for (const t of dueToday) L.push(taskLine(t));
-        }
-        if (projLines.length) L.push(...projLines);
-        L.push('');
-    }
-
-    // 🔁 Carried over from earlier days — active, not late.
-    if (rolling.length) L.push(...rollingBlock(rolling, chronic), '');
-
-    // ✅ Everything else still open — full list, grouped by priority.
-    L.push(`✅ ${b(`משימות פתוחות נוספות (${rest.length}):`)}`);
-    if (!rest.length) L.push(allPending.length ? '• אין נוספות מעבר למה שלמעלה. 👌' : '• אין משימות פתוחות — לוח נקי! 🎉');
-    else L.push(...tasksByPriority(rest));
-    L.push('');
-
-    if (habits.length) {
-        L.push(`🔁 ${b(`הרגלים להיום (${habits.length}):`)}`);
-        for (const h of habits) L.push(`• ${h.name}`);
-        L.push('');
-    }
-
-    if (fin.total_income > 0 || fin.total_expenses > 0) {
-        L.push(`💰 ${b('תמונת מצב כספית (החודש):')}`);
-        L.push(`• הכנסות: ${NIS(fin.total_income)} · הוצאות: ${NIS(fin.total_expenses)} · מאזן: ${signedNIS(fin.net)}`);
-        L.push('');
-    }
-
-    if (alerts.length) {
-        L.push(`⚠️ ${b('התראות תקציב:')}`);
-        for (const line of budgetAlertLines(alerts)) L.push(line);
-        L.push('');
-    }
-
-    L.push(`💪 ${b('שיהיה יום מוצלח ומלא עשייה!')}`);
-    return compose(L);
+    return rankTasks(storage.getPendingTasks('active'), dateStr).map((r: any) => r.task);
 }
 
-/** Evening review — same layout language as the morning briefing, looking forward to tomorrow. */
-async function buildEveningReview(dateStr: string): Promise<string> {
-    const week = storage.getExpenseSummary('week').total;
-    const fin = storage.getFinancialOverview('month');
-    const tasks: TaskLike[] = storage.getPendingTasks('active');
-    const recurringCount = storage.getActiveRecurringTasks().length;
-
-    const tomorrow = new Date(`${dateStr}T12:00:00`);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const tomorrowStr = tomorrow.toLocaleDateString('sv-SE', { timeZone: TZ });
-    const events = await getDayEvents(tomorrowStr);
-
-    const { missed, rolling, chronic } = splitQueue(tasks, dateStr);
-    const claimed = new Set([...missed, ...rolling].map(t => t.id));
-    const dueTomorrow = tasks.filter(t => !claimed.has(t.id) && t.deadline === tomorrowStr);
-    dueTomorrow.forEach(t => claimed.add(t.id));
-    const rest = tasks.filter(t => !claimed.has(t.id) && t.state !== 'waiting');
-
-    const L: string[] = [];
-    L.push(`🌙 ${b(`סיכום ערב — ${dateStr}`)}`, `_${hebrewDate(dateStr, TZ)}_`, '');
-
-    L.push(...agendaOrFailure(events, 'לו״ז למחר:', 'אין עדיין אירועים בלו״ז למחר.'), '');
-
-    if (missed.length || dueTomorrow.length) {
-        L.push(`⏰ ${b('דד-ליינים:')}`);
-        L.push(...missedDeadlineBlock(missed, dateStr));
-        if (dueTomorrow.length) {
-            L.push(`📌 ${b('דד-ליין מחר')} (${dueTomorrow.length}):`);
-            for (const t of dueTomorrow) L.push(taskLine(t));
-        }
-        L.push('');
-    }
-
-    // Anything unfinished tonight rolls into tomorrow by itself — say so, so the
-    // evening report reads as a handover rather than a list of today's failures.
-    if (rolling.length) L.push(...rollingBlock(rolling, chronic), '');
-
-    L.push(`✅ ${b(`משימות פתוחות נוספות (${rest.length}):`)}`);
-    if (!rest.length) L.push(tasks.length ? '• אין נוספות מעבר למה שלמעלה. 👌' : '• אין משימות פתוחות — הכול סגור! 🎉');
-    else L.push(...tasksByPriority(rest));
-    L.push('');
-
-    // Habit streaks. Silent when no habits are tracked at all.
-    const habitsWithStreaks = storage.getHabitsWithStreaks();
-    if (habitsWithStreaks.length) {
-        const done = habitsWithStreaks.filter((h: any) => h.done_today).length;
-        L.push(`🔁 ${b(`הרגלים יומיים (${done}/${habitsWithStreaks.length} הושלמו):`)}`);
-        for (const h of habitsWithStreaks) {
-            const mark = h.done_today ? '✅' : '⬜';
-            const streak = h.frequency !== 'daily' ? '' : h.streak > 1 ? ` — רצף של ${hebrewDays(h.streak)}` : (h.streak === 1 ? ' — יום ראשון ברצף' : '');
-            L.push(`${mark} ${h.name}${streak}`);
-        }
-        L.push('');
-    }
-
-    L.push(`💰 ${b('כספים:')}`);
-    L.push(`• הוצאות השבוע: ${NIS(week)}`);
-    if (fin.total_income > 0 || fin.total_expenses > 0) L.push(`• מאזן החודש עד כה: ${signedNIS(fin.net)}`);
-    if (recurringCount > 0) L.push('', `🔄 ${b('תבניות משימות מחזוריות פעילות:')} ${recurringCount}`);
-
-    L.push('', `😴 ${b('לילה טוב ומנוחה נעימה!')}`);
-    return compose(L);
+async function buildMorningBriefing(dateStr: string): Promise<string> {
+    const ranked = await currentQueue(dateStr);
+    const [events, info] = await Promise.all([getDayEvents(dateStr), dayInfoLines(dateStr, config.city)]);
+    return morningMessage({ name: OWNER_NAME, date: dateStr, tz: TZ, info, events, ranked });
 }
 
-/**
- * Deadline watch — kept for on-demand/manual use only.
- * Its content is now part of the 08:00 briefing (see buildMorningBriefing), and
- * the 07:30 schedule row was disabled so the two don't ping back to back.
- * Silent (null) when there is nothing to report.
- */
-function buildDeadlineWatch(dateStr: string): string | null {
-    // Deadlines only — a rolled-over plan is deliberately NOT reported here.
-    const missed: TaskLike[] = storage.getPendingTasks('overdue');
-    const dueToday: TaskLike[] = storage.getPendingTasks('active').filter((t: any) => t.deadline === dateStr);
-    const projLines = projectDeadlineLines(7);
-
-    if (!missed.length && !dueToday.length && !projLines.length) return null;
-
-    const L: string[] = [`⏰ ${b(`דד-ליינים — ${dateStr}`)}`, ''];
-    if (missed.length) L.push(...missedDeadlineBlock(missed, dateStr), '');
-    if (dueToday.length) {
-        L.push(`📌 ${b('דד-ליין היום')} (${dueToday.length}):`);
-        for (const t of dueToday) L.push(taskLine(t));
-        L.push('');
-    }
-    if (projLines.length) L.push(...projLines);
-    return compose(L);
+async function buildEveningReview(): Promise<string> {
+    const tomorrow = storage.dateOffsetStr(1);
+    return eveningMessage({ tomorrow, tz: TZ, events: await getDayEvents(tomorrow), tasks: storage.getPendingTasks('active') });
 }
 
-/**
- * Stale-task nudge — undated tasks pending for 3+ weeks. Weekly, silent when
- * nothing is stale. The point is to force a decision (date it or drop it).
- */
-function buildStaleTaskNudge(): string | null {
-    const stale: TaskLike[] = storage.getStaleTasks(21);
-    if (!stale.length) return null;
-
-    const L: string[] = [
-        `🧹 ${b(`${stale.length} משימות ללא תאריך יעד כבר 3 שבועות ומעלה:`)}`, '',
-    ];
-    for (const t of stale) L.push(taskLine(t, t.date ? ` (נוספה ב-${t.date})` : ''));
-    L.push('', 'שווה לקבוע להן תאריך יעד או פשוט למחוק אותן. 🤔');
-    return compose(L);
-}
-
-function buildBudgetAlert(): string | null {
-    const flagged = storage.checkBudgetAlerts().filter((a: any) => a.alert !== 'ok');
-    if (!flagged.length) return null; // silent when all clear
-    return compose([`⚠️ ${b('בדיקת תקציב:')}`, '', ...budgetAlertLines(flagged)]);
-}
-
+/** New unread mail since yesterday, without what triage already told the owner about. */
 async function buildEmailDigest(): Promise<string | null> {
-    const res = await emailDigestTools.get_email_digest.execute({});
-    if (!res || res.status === 'error' || res.status === 'not_configured') return null;
-    const total = res.total_unseen ?? 0;
-    if (!total) return null; // silent when the inbox is quiet
-    const L = [`📧 ${b(`תקציר מיילים — ${total} לא נקראו`)}`];
-    for (const d of (res.digests || [])) {
-        if (!d || d.status !== 'ok' || !d.unseen) continue;
-        L.push('', `${b(d.account || 'תיבה')} (${d.unseen} לא נקראו):`);
-        for (const e of (d.top_emails || [])) L.push(`• ${e.subject}`);
-    }
-    return L.length > 1 ? compose(L) : null;
+    const accounts = await fetchUnreadEmails({ sinceHours: 24, limitPerAccount: 50 });
+    const own = ownAddresses();
+    const mails = accounts.filter((a: any) => a.status === 'ok').flatMap((a: any) => {
+        const told = storage.getToldEmailKeys(a.account, a.emails.map((e: any) => e.messageKey));
+        return a.emails.filter((e: any) => !told.has(e.messageKey) && !isOwnAlert(e, own));
+    });
+    const names: Record<string, string> = { personal: 'המייל האישי', university: 'האוניברסיטה' };
+    return mailMessage(mails, accounts.filter((a: any) => a.status === 'error').map((a: any) => names[a.account] || a.account));
 }
 
-// ─── Analytical builders (fully deterministic — see note above) ───────
-
-async function buildWeeklyRecap(dateStr: string): Promise<string> {
-    const exp = storage.getExpenseSummary('week');
-    const fin = storage.getFinancialOverview('week');
-    const tasks: TaskLike[] = storage.getPendingTasks('active');
-    const recurringCount = storage.getActiveRecurringTasks().length;
-    const { missed, chronic } = splitQueue(tasks, dateStr);
-
-    const L: string[] = [`📈 ${b(`סיכום שבועי — לשבוע שהסתיים ב-${dateStr}`)}`, ''];
-
-    L.push(`💸 ${b('כספים השבוע:')}`);
-    L.push(`• סך ההוצאות: ${NIS(exp.total)}`);
-    if (exp.categories.length) {
-        for (const c of exp.categories.slice(0, 5)) L.push(`  ◦ ${c.category}: ${NIS(c.total)} (${c.count} פעמים)`);
-    }
-    if (fin.total_income > 0 || fin.total_expenses > 0) {
-        L.push(`• מאזן: ${signedNIS(fin.net)} (נכנס ${NIS(fin.total_income)}, יצא ${NIS(fin.total_expenses)})`);
-    }
-    L.push('');
-
-    // Habits — a week is the right window to see whether streaks actually held.
-    const habits = storage.getHabitsWithStreaks();
-    if (habits.length) {
-        L.push(`🔁 ${b('הרגלים:')}`);
-        for (const h of habits) {
-            const streak = h.frequency !== 'daily' ? `${h.streak} פעמים עד היום` : h.streak > 0 ? `רצף של ${hebrewDays(h.streak)}` : 'הרצף נקטע';
-            L.push(`• ${h.name} — ${streak}`);
-        }
-        L.push('');
-    }
-
-    // Overdue first as its own block, then everything else by priority — the
-    // same shape as the daily reports, so the three read as one family.
-    // A week is the right window for the chronic-rollover signal: one slipped day
-    // is noise, four in a row is the queue telling you the task is wrong.
-    const claimedWeekly = new Set([...missed, ...chronic].map(t => t.id));
-    const restWeekly = tasks.filter(t => !claimedWeekly.has(t.id));
-    L.push(`✅ ${b(`משימות פתוחות (${tasks.length}):`)}`);
-    if (!tasks.length) L.push('• אין משימות פתוחות — סיימת את השבוע נקי! 🎉');
-    if (missed.length) {
-        L.push(...missedDeadlineBlock(missed, dateStr));
-    }
-    if (chronic.length) {
-        L.push(`🔁 ${b(`נדחות שוב ושוב (${chronic.length})`)} — ${CHRONIC_ROLLOVER_THRESHOLD}+ דחיות. לפצל, להקטין או לוותר:`);
-        for (const t of chronic) L.push(taskLine(t));
-    }
-    if (restWeekly.length) L.push(...tasksByPriority(restWeekly));
-    if (recurringCount > 0) L.push('', `🔄 ${b('תבניות משימות מחזוריות פעילות:')} ${recurringCount}`);
-
-    L.push('', `💪 ${b('שבוע חדש, בוא נעשה אותו חזק!')}`);
-    return compose(L); // deterministic: the SQLite-built draft IS the message
+function buildWeeklyRecap(dateStr: string): string {
+    return weeklyMessage({
+        today: dateStr,
+        completed: storage.countCompletedSince(7),
+        tasks: storage.getPendingTasks('active'),
+        habits: storage.getHabitDays(7),
+        spent: storage.getExpenseSummary('week').total,
+    });
 }
 
-async function buildMonthlyFinanceReview(dateStr: string): Promise<string | null> {
+function buildMonthlyFinanceReview(dateStr: string): string | null {
     // Self-gate: only fire on the LAST day of the month, so the month-to-date overview covers
     // the month that is ending. A month ending on a Friday is reviewed on Thursday: the Friday
     // 21:00 run falls inside Shabbat quiet hours and the review used to be lost.
     const d = new Date(`${dateStr}T12:00:00`);
     const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0);
     const endsOnShabbatEve = config.scheduler.quietShabbat && lastDay.getDay() === 5;
-    const runDay = lastDay.getDate() - (endsOnShabbatEve ? 1 : 0);
-    if (d.getDate() !== runDay) return null;
+    if (d.getDate() !== lastDay.getDate() - (endsOnShabbatEve ? 1 : 0)) return null;
 
     const fin = storage.getFinancialOverview('month');
-    const exp = storage.getExpenseSummary('month');
     const alerts = storage.checkBudgetAlerts().filter((a: any) => a.alert !== 'ok');
     if (!fin.total_income && !fin.total_expenses && !alerts.length) return null; // nothing logged → silent
+    return monthlyMoneyMessage({ date: dateStr, income: fin.total_income, expenses: fin.total_expenses, categories: storage.getExpenseSummary('month').categories, alerts });
+}
 
-    const L: string[] = [`🗓️ ${b(`סיכום כספי חודשי — ${hebrewMonth(dateStr, TZ)}`)}`, ''];
-    L.push(`💰 ${b('שורה תחתונה:')}`);
-    L.push(`• הכנסות: ${NIS(fin.total_income)} · הוצאות: ${NIS(fin.total_expenses)} · מאזן: ${signedNIS(fin.net)}`);
-    if (exp.categories.length) {
-        L.push('', `📊 ${b('הקטגוריות הגדולות:')}`);
-        for (const c of exp.categories.slice(0, 5)) L.push(`• ${c.category}: ${NIS(c.total)} (${c.count} פעמים)`);
-    }
-    if (alerts.length) {
-        L.push('', `⚠️ ${b('תקציבים בחריגה או בסיכון:')}`);
-        for (const line of budgetAlertLines(alerts)) L.push(line);
-    }
-    L.push('', `🚀 ${b('חודש חדש, התחלה נקייה.')}`);
-    return compose(L); // deterministic: the SQLite-built draft IS the message
+/** The habits poll goes out on WhatsApp only: ticks can't be read from anywhere else. */
+async function sendHabitPoll(dateStr: string): Promise<string> {
+    const options: string[] = [...new Set<string>(storage.getHabitsForPoll().map(pollOption))].slice(0, MAX_POLL_OPTIONS);
+    if (options.length < 2) return 'skipped_empty'; // WhatsApp needs at least two options
+    if (storage.getSetting(K_STATE, 'ok') === 'down') return 'skipped_whatsapp_down';
+    return await sendWhatsAppPoll(`${HABIT_POLL_PREFIX} · ${shortDay(dateStr)}`, options) ? 'sent' : 'error';
 }
 
 // ─── Job dispatch. Returns { status, message } ────────────────────────
@@ -559,24 +316,26 @@ async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: s
             // tool surface calls ensureDailyRollover() too, so a Mac that was
             // asleep at 07:00 still gets a correct queue on the first question.
             const rolled = storage.ensureDailyRollover().rolled;
-            const count = storage.generateDueRecurringTasks();
+            storage.generateDueRecurringTasks(); // they show up in the 08:00 briefing
             if (rolled > 0) console.log(`[Scheduler] Rolled ${rolled} unfinished task(s) into today.`);
-            return { status: count > 0 ? 'sent' : 'skipped_empty', message: count > 0 ? `🔄 ${b('משימות מחזוריות')} — נוצרו ${count} משימות להיום.` : null };
+            return { status: 'skipped_empty', message: null };
         }
+        case 'habit_poll':
+            return { status: await sendHabitPoll(n.dateStr), message: null };
         case 'morning_briefing':
             return { status: 'sent', message: await buildMorningBriefing(n.dateStr) };
         case 'evening_review':
-            return { status: 'sent', message: await buildEveningReview(n.dateStr) };
+            return { status: 'sent', message: await buildEveningReview() };
         case 'deadline_watch': {
-            const msg = buildDeadlineWatch(n.dateStr);
+            const msg = deadlineMessage(storage.getPendingTasks('active'), n.dateStr);
             return { status: msg ? 'sent' : 'skipped_empty', message: msg };
         }
         case 'stale_task_nudge': {
-            const msg = buildStaleTaskNudge();
+            const msg = staleMessage(storage.getStaleTasks(21));
             return { status: msg ? 'sent' : 'skipped_empty', message: msg };
         }
         case 'budget_check': {
-            const msg = buildBudgetAlert();
+            const msg = budgetMessage(storage.checkBudgetAlerts().filter((a: any) => a.alert !== 'ok'));
             return { status: msg ? 'sent' : 'skipped_empty', message: msg };
         }
         case 'email_digest': {
@@ -625,9 +384,9 @@ async function runJob(s: any, n: LocalNow): Promise<{ status: string; message: s
             return { status: household.runBillCheckJob(n.dateStr) === 'queued' ? 'queued' : 'skipped_empty', message: null };
         }
         case 'weekly_recap':
-            return { status: 'sent', message: await buildWeeklyRecap(n.dateStr) };
+            return { status: 'sent', message: buildWeeklyRecap(n.dateStr) };
         case 'monthly_finance_review': {
-            const msg = await buildMonthlyFinanceReview(n.dateStr);
+            const msg = buildMonthlyFinanceReview(n.dateStr);
             return { status: msg ? 'sent' : 'skipped_empty', message: msg };
         }
         default:
@@ -713,9 +472,7 @@ async function runWatchdog(): Promise<void> {
             storage.setSetting(K_STATE, 'ok');
             await tryAlert(
                 '✅ Astra: WhatsApp is back',
-                `✅ החיבור של אסטרה לוואטסאפ חזר.\n\n` +
-                `הוא היה מנותק ${humanDuration(now - downSince)}. מעכשיו ההודעות חוזרות לוואטסאפ ` +
-                `(אפשר להמשיך לכתוב לי גם כאן בטלגרם).`,
+                `✅ הוואטסאפ חזר (היה מנותק ${humanDuration(now - downSince)}). ממשיכים שם.`,
             );
             // The retry throttle belongs to one outage. Left set, a new logout within 30
             // minutes of recovering (2026-12-28 23:50) got no alert and no QR.
@@ -745,8 +502,7 @@ async function runWatchdog(): Promise<void> {
         if (now - num(K_LAST_ALERT) < WD_REMINDER_MS) return;
         await tryAlert(
             '⚠️ Astra: WhatsApp still down',
-            `Astra's WhatsApp channel is STILL down (${downFor}).\n\n${detail}\n\n` +
-            `Re-link on the Mac Mini:\n  openclaw channels login --channel whatsapp --account default`,
+            `⚠️ הוואטסאפ של אסטרה עדיין מנותק (${downFor}). לחיבור מחדש, לכתוב בטלגרם "שלחי QR".`,
         );
         return;
     }
@@ -758,17 +514,10 @@ async function runWatchdog(): Promise<void> {
     const loggedOut = !h.probeError && !h.linked;
     const delivered = await tryAlert(
         '⚠️ Astra: WhatsApp channel is DOWN',
-        `⚠️ אסטרה התנתקה מוואטסאפ.\n\n` +
-        `מנותקת מאז: ${new Date(downSince).toLocaleString('he-IL', { timeZone: TZ })} (${downFor})\n` +
-        `פרטים: ${detail}\n\n` +
-        `בינתיים: כתוב לי בטלגרם (@Astra_beta_bot), אני עונה משם. התדריכים וההתראות יגיעו לטלגרם בלבד.\n\n` +
+        `⚠️ ${b('הוואטסאפ של אסטרה התנתק')}\nבינתיים אפשר לכתוב לי בטלגרם (@Astra_beta_bot), וההודעות יגיעו לשם.\n` +
         (loggedOut
-            ? `איך מחברים מחדש: קוד QR נשלח עכשיו לצ'אט בטלגרם. סורקים אותו מהטלפון של אסטרה: ` +
-              `וואטסאפ ← הגדרות ← מכשירים מקושרים ← קישור מכשיר. הקוד מתחלף כל כמה שניות ומתעדכן לבד; ` +
-              `אם הוא פג, כתוב לי בטלגרם "שלחי QR".\n` +
-              `גיבוי, מה-Mac: openclaw channels login --channel whatsapp --account default`
-            : `החיבור עדיין רשום אבל לא פעיל; בדרך כלל הוא חוזר לבד. אם לא, הפעל מחדש את ה-gateway: openclaw gateway restart`) +
-        `\n\nזו ההודעה היחידה על הניתוק. תקבל עוד אחת כשהחיבור יחזור.`,
+            ? 'לחיבור: לסרוק את ה-QR ששלחתי לטלגרם, מהטלפון של אסטרה (הגדרות ← מכשירים מקושרים). פג תוקף? לכתוב "שלחי QR".'
+            : 'בדרך כלל זה חוזר לבד. אעדכן כשיחזור.'),
     );
     if (delivered) {
         storage.setSetting(K_STATE, 'down');
@@ -879,7 +628,7 @@ async function tick(): Promise<void> {
                 // fallback) so a broken job is never discovered by its absence.
                 await notifyOwner(
                     `⚠️ Astra: ${s.job} failed`,
-                    `⚠️ ${b(`המשימה המתוזמנת "${s.job}" נכשלה`)}\n\nשגיאה: ${err.message}`,
+                    `⚠️ ההודעה הקבועה "${s.job}" נכשלה: ${String(err.message).slice(0, 150)}`,
                 );
             }
         }
@@ -972,6 +721,11 @@ async function deliverHouseholdOutbox(n: LocalNow): Promise<void> {
 // On its own timer rather than in tick(): a pass can take minutes (IMAP + LLM), and
 // no due briefing should wait on it. Decisions live in email-triage.ts.
 
+/** Addresses Astra's own alert emails come from; they are not mail to report. */
+function ownAddresses(): string[] {
+    return [config.smtp.from, config.smtp.user, config.imapAccounts.personal?.user].filter(Boolean);
+}
+
 let triaging = false;
 
 async function emailTriageTimer(): Promise<void> {
@@ -1003,7 +757,7 @@ async function emailTriageTimer(): Promise<void> {
             recordInvite: storage.recordEmailInvite,
             getPendingInvites: storage.getPendingEmailInvites,
             markInvitesAsked: storage.markEmailInvitesAsked,
-            ownAddresses: [config.smtp.from, config.smtp.user, config.imapAccounts.personal?.user].filter(Boolean),
+            ownAddresses: ownAddresses(),
         });
         if (r.newEmails || r.alerted || r.held || r.failed || r.invites) {
             console.log(`[EmailTriage] new=${r.newEmails} classified=${r.classified} alerted=${r.alerted} held=${r.held} invites=${r.invites || 0} failed=${r.failed}`);
@@ -1012,6 +766,80 @@ async function emailTriageTimer(): Promise<void> {
         console.error('[EmailTriage] unexpected error —', String(err?.message || err).slice(0, 200));
     } finally {
         triaging = false;
+    }
+}
+
+// ─── Timed reminders ──────────────────────────────────────────────────
+// On their own 20s timer, so a slow briefing never delays one. Sent at the exact time the user
+// picked, quiet hours included: he asked for that hour. A failed send is retried for a day.
+
+const REMINDER_TICK_MS = 20_000;
+const REMINDER_RETRY_MS = 60_000;
+const REMINDER_GIVE_UP_MS = 24 * 3600_000;
+const reminderRetryAt = new Map<number, number>();
+let reminding = false;
+
+async function remindersTimer(): Promise<void> {
+    if (reminding) return;
+    reminding = true;
+    try {
+        const now: string = toLocalIso(Math.floor(Date.now() / 1000)).slice(0, 16);
+        for (const r of storage.getPendingReminders(now)) {
+            if ((reminderRetryAt.get(r.id) || 0) > Date.now()) continue;
+            const lateMs = Date.now() - parseTimeInput(r.remind_at) * 1000;
+            const late = lateMs > 10 * 60_000 ? `\n(התזכורת הייתה ל-${r.remind_at.slice(11)}${r.remind_at.slice(0, 10) === now.slice(0, 10) ? '' : `, ${shortDay(r.remind_at.slice(0, 10))}`})` : '';
+            const { delivered } = await notifyOwner('Astra: reminder', `⏰ ${b(r.text)}${late}`);
+            if (delivered || lateMs > REMINDER_GIVE_UP_MS) {
+                storage.finishReminder(r, now, delivered);
+                reminderRetryAt.delete(r.id);
+                console.log(`[Reminders] #${r.id}: ${delivered ? 'sent' : 'gave up'}`);
+            } else {
+                reminderRetryAt.set(r.id, Date.now() + REMINDER_RETRY_MS);
+            }
+        }
+    } catch (err: any) {
+        console.error('[Reminders] error —', String(err?.message || err).slice(0, 200));
+    } finally {
+        reminding = false;
+    }
+}
+
+// ─── "Time to leave" (departures.ts) ──────────────────────────────────
+
+const DEPARTURE_TICK_MS = 5 * 60_000;
+let departing = false;
+
+async function departuresTimer(): Promise<void> {
+    if (departing) return;
+    departing = true;
+    try {
+        await runDeparturePass({
+            events: async (from, to): Promise<DepEvent[]> => {
+                const res = await getCalendarClient().events.list({
+                    calendarId: config.calendarId, timeZone: TZ, singleEvents: true, orderBy: 'startTime', maxResults: 50,
+                    timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(),
+                });
+                return (res.data.items || []).filter((e: any) => e.start?.dateTime && e.end?.dateTime).map((e: any) => ({
+                    id: e.id, title: e.summary || '', location: e.location || '',
+                    start: Date.parse(e.start.dateTime), end: Date.parse(e.end.dateTime),
+                }));
+            },
+            route: async a => {
+                const r = await transitTools.plan_transit_route.execute({ ...a, max_routes: 1 });
+                if (r.status === 'success') r.recommended.depart_epoch = parseTimeInput(r.recommended.depart_at);
+                return r;
+            },
+            get: storage.getDeparture,
+            save: storage.saveDeparture,
+            notify: notifyOwner,
+            quiet: () => inQuietHours(localNow()).quiet,
+            now: () => Date.now(),
+            timezone: TZ,
+        });
+    } catch (err: any) {
+        console.error('[Departures] error —', String(err?.message || err).slice(0, 200));
+    } finally {
+        departing = false;
     }
 }
 
@@ -1049,6 +877,13 @@ console.log(
 
 void tick();
 setInterval(() => { void tick(); }, TICK_MS);
+void remindersTimer();
+setInterval(() => { void remindersTimer(); }, REMINDER_TICK_MS);
+if (config.googleMapsApiKey && config.homeAddress) {
+    void departuresTimer();
+    setInterval(() => { void departuresTimer(); }, DEPARTURE_TICK_MS);
+}
+console.log(`[Departures] ${config.googleMapsApiKey && config.homeAddress ? 'enabled' : 'disabled (needs GOOGLE_MAPS_API_KEY and HOME_ADDRESS)'}`);
 if (config.emailTriage.enabled) {
     void emailTriageTimer();
     setInterval(() => { void emailTriageTimer(); }, config.emailTriage.pollMinutes * 60 * 1000);
