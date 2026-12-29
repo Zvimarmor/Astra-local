@@ -1,4 +1,4 @@
-import { addPendingFact, getActivePendingFact, resolvePendingFact, appendToLearnedFacts } from './storage';
+import { addPendingFact, getActivePendingFact, resolvePendingFact, getApprovedFacts, forgetFact } from './storage';
 
 /**
  * Memory Tools — Approval-based Append-Only Learning
@@ -10,10 +10,8 @@ import { addPendingFact, getActivePendingFact, resolvePendingFact, appendToLearn
  *   1. Astra calls propose_new_fact → fact is stored as "pending" in SQLite
  *   2. Astra relays the confirmation prompt to the user
  *   3. User replies yes/no → Astra calls approve_fact
- *   4. If approved, the fact is appended to knowledge/learned_facts.md
- *
- * The pending_facts SQLite table is the source of truth for pending state.
- * learned_facts.md is strictly append-only (never read, edited, or truncated).
+ *   4. If approved, the row in pending_facts is marked approved: that IS the saved fact
+ *   5. list_facts reads them back, forget_fact removes one
  */
 
 export const memoryTools = {
@@ -74,7 +72,6 @@ export const memoryTools = {
                 }
 
                 if (args.approved) {
-                    appendToLearnedFacts(pending.proposed_fact);
                     return {
                         status: "saved",
                         message: "✅ Saved!"
@@ -87,6 +84,35 @@ export const memoryTools = {
                 }
             } catch (err: any) {
                 console.error("[Memory] Error approving fact:", err.message);
+                return { status: "error", error: err.message };
+            }
+        }
+    },
+
+    list_facts: {
+        name: "list_facts",
+        description: "List every fact the user approved.",
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+            try {
+                const facts = getApprovedFacts();
+                return { status: "success", count: facts.length, facts };
+            } catch (err: any) {
+                return { status: "error", error: err.message };
+            }
+        }
+    },
+
+    forget_fact: {
+        name: "forget_fact",
+        description: "Delete one saved fact by its id (from list_facts).",
+        parameters: { type: "object", properties: { id: { type: "number" } }, required: ["id"] },
+        execute: async (args: any) => {
+            try {
+                return forgetFact(Number(args.id))
+                    ? { status: "success", message: "Forgotten." }
+                    : { status: "error", error: `No saved fact with id ${args.id}. Call list first.` };
+            } catch (err: any) {
                 return { status: "error", error: err.message };
             }
         }

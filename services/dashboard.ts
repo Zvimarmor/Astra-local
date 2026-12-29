@@ -23,13 +23,14 @@ import Database from 'better-sqlite3';
 import dotenv from 'dotenv';
 import os from 'os';
 
-dotenv.config();
+const ROOT = path.join(__dirname, '..');
+dotenv.config({ path: path.join(ROOT, '.env') });
 
 // ─── Configuration ───────────────────────────────────────────────────
 
 const PORT = parseInt(process.env.DASHBOARD_PORT || '3001', 10);
 const TOKEN = process.env.DASHBOARD_TOKEN || '';
-const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'data', 'memory.db');
+const DB_PATH = process.env.DB_PATH || path.join(ROOT, 'data', 'memory.db');
 const TIMEZONE = process.env.TIMEZONE || 'Asia/Jerusalem';
 // Gemini replaced the local Ollama endpoint (2026-08-06).
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -135,7 +136,7 @@ function getDatabaseInfo() {
         const completedToday = (db.prepare("SELECT COUNT(*) as c FROM habits WHERE last_logged_date = ?").get(today) as any)?.c || 0;
 
         // Expenses (this month)
-        const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+        const monthStart = `${new Date().toLocaleDateString('sv-SE', { timeZone: TIMEZONE }).slice(0, 7)}-01`;
         const monthExpenses = (db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM expenses WHERE date >= ?").get(monthStart) as any)?.total || 0;
         const expenseCount = (db.prepare("SELECT COUNT(*) as c FROM expenses WHERE date >= ?").get(monthStart) as any)?.c || 0;
 
@@ -163,7 +164,7 @@ function getFinancialInfo() {
     try {
         if (!db) return {};
 
-        const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+        const monthStart = `${new Date().toLocaleDateString('sv-SE', { timeZone: TIMEZONE }).slice(0, 7)}-01`;
 
         const totalExpenses = (db.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM expenses WHERE date >= ?").get(monthStart) as any)?.total || 0;
 
@@ -185,7 +186,7 @@ function getBudgetInfo() {
     try {
         if (!db) return [];
 
-        const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+        const monthStart = `${new Date().toLocaleDateString('sv-SE', { timeZone: TIMEZONE }).slice(0, 7)}-01`;
 
         let budgets: any[] = [];
         try {

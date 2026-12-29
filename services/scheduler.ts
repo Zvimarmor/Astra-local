@@ -214,8 +214,9 @@ async function notifyGuest(job: string, text: string): Promise<{ via: string; de
 // kept readable by grouping (priority headers), not by dropping data.
 
 
-/** Fetch a compact list of the given day's Google Calendar events. Never throws — returns [] on any failure. */
-async function getDayEvents(dateStr: string): Promise<EventLike[]> {
+/** The given day's Google Calendar events. Never throws. null = the calendar could not be read
+ *  (after one retry), which a report must say: "no events" would be a false all-clear. */
+async function getDayEvents(dateStr: string, attempt = 1): Promise<EventLike[] | null> {
     try {
         const calendar = getCalendarClient();
         const timeMin = new Date(`${dateStr}T00:00:00`).toISOString();
@@ -232,8 +233,15 @@ async function getDayEvents(dateStr: string): Promise<EventLike[]> {
         }));
     } catch (err: any) {
         console.error('[Scheduler] Calendar fetch failed:', err.message);
-        return [];
+        if (attempt >= 2) return null;
+        await new Promise(r => setTimeout(r, 10_000));
+        return getDayEvents(dateStr, attempt + 1);
     }
+}
+
+function agendaOrFailure(events: EventLike[] | null, header: string, emptyText: string): string[] {
+    if (events) return agendaBlock(events, TZ, header, emptyText);
+    return [`📅 ${b(header)}`, '• ⚠️ לא הצלחתי לקרוא את היומן כרגע, אז ייתכן שיש אירועים שלא מופיעים כאן.'];
 }
 
 /** Projects with a target date inside the horizon, as Hebrew lines. */
@@ -282,7 +290,7 @@ async function buildMorningBriefing(dateStr: string): Promise<string> {
     L.push(`☀️ ${b(`בוקר טוב ${OWNER_NAME}! סיכום יומי — ${dateStr}`)}`, `_${hebrewDate(dateStr, TZ)}_`, '');
 
     // 📅 Agenda (all-day events get their own header — never "00:00 — …").
-    L.push(...agendaBlock(events, TZ, 'לו״ז להיום:', 'אין אירועים בלו״ז היום.'), '');
+    L.push(...agendaOrFailure(events, 'לו״ז להיום:', 'אין אירועים בלו״ז היום.'), '');
 
     // ⏰ Deadlines — RED IS RARE NOW. Only a blown external deadline lands here;
     // work the user simply hasn't reached yet gets the amber rolling block below.
@@ -352,7 +360,7 @@ async function buildEveningReview(dateStr: string): Promise<string> {
     const L: string[] = [];
     L.push(`🌙 ${b(`סיכום ערב — ${dateStr}`)}`, `_${hebrewDate(dateStr, TZ)}_`, '');
 
-    L.push(...agendaBlock(events, TZ, 'לו״ז למחר:', 'אין עדיין אירועים בלו״ז למחר.'), '');
+    L.push(...agendaOrFailure(events, 'לו״ז למחר:', 'אין עדיין אירועים בלו״ז למחר.'), '');
 
     if (missed.length || dueTomorrow.length) {
         L.push(`⏰ ${b('דד-ליינים:')}`);
@@ -380,7 +388,7 @@ async function buildEveningReview(dateStr: string): Promise<string> {
         L.push(`🔁 ${b(`הרגלים יומיים (${done}/${habitsWithStreaks.length} הושלמו):`)}`);
         for (const h of habitsWithStreaks) {
             const mark = h.done_today ? '✅' : '⬜';
-            const streak = h.streak > 1 ? ` — רצף של ${hebrewDays(h.streak)}` : (h.streak === 1 ? ' — יום ראשון ברצף' : '');
+            const streak = h.frequency !== 'daily' ? '' : h.streak > 1 ? ` — רצף של ${hebrewDays(h.streak)}` : (h.streak === 1 ? ' — יום ראשון ברצף' : '');
             L.push(`${mark} ${h.name}${streak}`);
         }
         L.push('');
@@ -482,7 +490,7 @@ async function buildWeeklyRecap(dateStr: string): Promise<string> {
     if (habits.length) {
         L.push(`🔁 ${b('הרגלים:')}`);
         for (const h of habits) {
-            const streak = h.streak > 0 ? `רצף של ${hebrewDays(h.streak)}` : 'הרצף נקטע';
+            const streak = h.frequency !== 'daily' ? `${h.streak} פעמים עד היום` : h.streak > 0 ? `רצף של ${hebrewDays(h.streak)}` : 'הרצף נקטע';
             L.push(`• ${h.name} — ${streak}`);
         }
         L.push('');
@@ -511,16 +519,19 @@ async function buildWeeklyRecap(dateStr: string): Promise<string> {
 }
 
 async function buildMonthlyFinanceReview(dateStr: string): Promise<string | null> {
-    // Self-gate: only fire on the LAST day of the month, so the month-to-date
-    // overview covers the full month that is ending.
+    // Self-gate: only fire on the LAST day of the month, so the month-to-date overview covers
+    // the month that is ending. A month ending on a Friday is reviewed on Thursday: the Friday
+    // 21:00 run falls inside Shabbat quiet hours and the review used to be lost.
     const d = new Date(`${dateStr}T12:00:00`);
-    const next = new Date(d);
-    next.setDate(d.getDate() + 1);
-    if (next.getMonth() === d.getMonth()) return null; // not the last day yet → silent
+    const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+    const endsOnShabbatEve = config.scheduler.quietShabbat && lastDay.getDay() === 5;
+    const runDay = lastDay.getDate() - (endsOnShabbatEve ? 1 : 0);
+    if (d.getDate() !== runDay) return null;
 
     const fin = storage.getFinancialOverview('month');
     const exp = storage.getExpenseSummary('month');
     const alerts = storage.checkBudgetAlerts().filter((a: any) => a.alert !== 'ok');
+    if (!fin.total_income && !fin.total_expenses && !alerts.length) return null; // nothing logged → silent
 
     const L: string[] = [`🗓️ ${b(`סיכום כספי חודשי — ${hebrewMonth(dateStr, TZ)}`)}`, ''];
     L.push(`💰 ${b('שורה תחתונה:')}`);
@@ -657,12 +668,12 @@ const num = (key: string): number => parseInt(storage.getSetting(key, '0'), 10) 
 let lastProbeAt = 0; // in-memory: probe cadence only — safe to lose on restart
 
 function humanDuration(ms: number): string {
-    if (ms <= 0) return 'just now';
     const mins = Math.floor(ms / 60000);
-    if (mins < 60) return `${mins}m`;
+    if (mins < 1) return 'פחות מדקה';
+    if (mins < 60) return `${mins} דק׳`;
     const hrs = Math.floor(mins / 60);
-    if (hrs < 24) return `${hrs}h ${mins % 60}m`;
-    return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
+    if (hrs < 24) return `${hrs} שע׳ ו-${mins % 60} דק׳`;
+    return `${hebrewDays(Math.floor(hrs / 24))} ו-${hrs % 24} שע׳`;
 }
 
 /** Attempt an out-of-band alert; record the attempt either way. Never throws. */
@@ -693,19 +704,22 @@ async function runWatchdog(): Promise<void> {
 
     // ── Healthy ────────────────────────────────────────────────────────
     if (h.ok) {
+        const downSince = num(K_FIRST_FAIL) || num(K_LAST_ALERT) || now;
         storage.setSetting(K_STREAK, '0');
         storage.setSetting(K_FIRST_FAIL, '0');
         if (state === 'down') {
             // Recovery is the other edge — one message, and it closes the incident
             // even if delivery fails (we must not get stuck re-announcing recovery).
-            const downMs = now - (num(K_LAST_ALERT) || now);
             storage.setSetting(K_STATE, 'ok');
             await tryAlert(
                 '✅ Astra: WhatsApp is back',
                 `✅ החיבור של אסטרה לוואטסאפ חזר.\n\n` +
-                `הוא היה מנותק כ-${humanDuration(downMs)}. מעכשיו ההודעות חוזרות לוואטסאפ ` +
+                `הוא היה מנותק ${humanDuration(now - downSince)}. מעכשיו ההודעות חוזרות לוואטסאפ ` +
                 `(אפשר להמשיך לכתוב לי גם כאן בטלגרם).`,
             );
+            // The retry throttle belongs to one outage. Left set, a new logout within 30
+            // minutes of recovering (2026-12-28 23:50) got no alert and no QR.
+            storage.setSetting(K_LAST_TRY, '0');
         }
         return;
     }
@@ -801,7 +815,7 @@ async function handleRelinkRequest(): Promise<void> {
     const requested = num(K_RELINK_REQUEST);
     if (!requested) return;
     storage.setSetting(K_RELINK_REQUEST, '0');
-    if (storage.getSetting(K_STATE, 'ok') !== 'down') return;
+    // startRelink re-checks linked=false itself; the stored state can lag a fresh logout.
     if (Date.now() - requested > 10 * 60 * 1000) return; // stale request
     await startRelink('requested from chat');
 }
@@ -850,7 +864,7 @@ async function tick(): Promise<void> {
                     const result = isGuestJob
                         ? await notifyGuest(s.job, message)
                         : await notifyOwner(`Astra: ${s.job}`, message);
-                    finalStatus = result.delivered ? 'sent' : 'error';
+                    finalStatus = result.delivered && status !== 'error' ? 'sent' : 'error';
                     via = result.via;
                 } else if (message && suppressNotify) {
                     finalStatus = 'skipped_quiet';
@@ -899,11 +913,11 @@ async function tick(): Promise<void> {
 // The household tools never send: they queue rows with the recipient set in code, and
 // this delivers them. Owner rows use notifyOwner (WhatsApp, then Telegram/email). Rows
 // for the roommate go to her WhatsApp only. The owner's fallback carriers are his, so
-// her messages are never re-routed. A row that keeps failing is given up on after
+// her messages are never re-routed, and wait while WhatsApp is down. A row that keeps failing is given up on after
 // HH_MAX_ATTEMPTS ticks, and one held longer than HH_EXPIRE_HOURS (e.g. a broken
 // channel over Shabbat) expires rather than arriving stale.
 
-const HH_MAX_ATTEMPTS = 5;
+const HH_MAX_ATTEMPTS = 15;
 const HH_EXPIRE_HOURS = 48;
 
 async function deliverHouseholdOutbox(n: LocalNow): Promise<void> {
@@ -912,6 +926,10 @@ async function deliverHouseholdOutbox(n: LocalNow): Promise<void> {
         const ageH = (Date.now() - new Date(String(row.created_at).replace(' ', 'T') + 'Z').getTime()) / 3600000;
         if (ageH > HH_EXPIRE_HOURS) {
             household.markOutbox(row.id, 'expired');
+            if (row.recipient === 'michal') {
+                household.queueMessage('zvi', 'delivery_failed',
+                    `⚠️ הודעה למיכל לא נשלחה כי הוואטסאפ היה מנותק (${row.kind}):\n\n${row.text}`);
+            }
             console.warn(`[Household] outbox #${row.id} (${row.kind} → ${row.recipient}) expired after ${Math.round(ageH)}h`);
             continue;
         }
@@ -928,6 +946,8 @@ async function deliverHouseholdOutbox(n: LocalNow): Promise<void> {
                 console.warn(`[Household] outbox #${row.id}: HOUSEHOLD_ROOMMATE_TARGET not set — dropped.`);
                 continue;
             }
+            // Down, or failing its latest probe: hold the row without using up attempts.
+            if (storage.getSetting(K_STATE, 'ok') === 'down' || num(K_STREAK) > 0) continue;
             ok = await sendWhatsAppText(row.text, target);
             if (!ok) err = 'WhatsApp send failed';
         }
@@ -983,6 +1003,7 @@ async function emailTriageTimer(): Promise<void> {
             recordInvite: storage.recordEmailInvite,
             getPendingInvites: storage.getPendingEmailInvites,
             markInvitesAsked: storage.markEmailInvitesAsked,
+            ownAddresses: [config.smtp.from, config.smtp.user, config.imapAccounts.personal?.user].filter(Boolean),
         });
         if (r.newEmails || r.alerted || r.held || r.failed || r.invites) {
             console.log(`[EmailTriage] new=${r.newEmails} classified=${r.classified} alerted=${r.alerted} held=${r.held} invites=${r.invites || 0} failed=${r.failed}`);

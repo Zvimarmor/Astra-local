@@ -1,8 +1,7 @@
 import {
     addRecurringTask,
     getActiveRecurringTasks,
-    deactivateRecurringTask,
-    generateDueRecurringTasks
+    deactivateRecurringTask
 } from './storage';
 
 /**

@@ -29,7 +29,9 @@ const ok = (c, n, g) => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { f
         && !t.isUpcomingInvitation({ date: '2028-01-01' }, '2026-11-15'), 'today..+1y only');
 
     console.log('\ntriage pass');
-    const now = new Date('2026-11-15T09:00:00Z');
+    const now = new Date();
+    const day = (n) => new Date(now.getTime() + n * 86400000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Jerusalem' });
+    const TODAY = day(0), PARTY = day(5);
     const emails = [
         { account: 'personal', messageKey: 'm1', from: 'דנה <dana@x.com>', subject: 'מוזמן ליום הולדת', date: now.toISOString(), body: 'יום שישי 20.11 ב-20:00 אצלי' },
         { account: 'university', messageKey: 'm2', from: 'Dean', subject: 'Exam moved', date: now.toISOString(), body: 'tomorrow 9am' },
@@ -49,13 +51,13 @@ const ok = (c, n, g) => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { f
     };
     // fetch order is [m1, m3, m2] → model ids 0,1,2 must match that order
     deps.generate = async (sys) => { ok(/invitation:/.test(sys), 'prompt asks for invitations'); return JSON.stringify([
-        { id: 0, needs_action: false, event_soon: false, event_time: '', summary: 'הזמנה', proposed_action: '', invitation: { title: 'יום הולדת של דנה', date: '2026-11-20', start: '20:00', end: '', location: '' } },
+        { id: 0, needs_action: false, event_soon: false, event_time: '', summary: 'הזמנה', proposed_action: '', invitation: { title: 'יום הולדת של דנה', date: PARTY, start: '20:00', end: '', location: '' } },
         { id: 1, needs_action: false, event_soon: false, event_time: '', summary: '', proposed_action: '', invitation: null },
         { id: 2, needs_action: true, event_soon: true, event_time: 'מחר 9:00', summary: 'מבחן הוזז', proposed_action: 'לבדוק', invitation: null },
     ]); };
     let res = await t.runEmailTriagePass(deps);
     ok(sent.length === 0 && res.held === 1, 'quiet hours: nothing sent, urgent held', res);
-    ok(storage.getPendingEmailInvites('2026-11-15').length === 1, 'invitation stored as pending');
+    ok(storage.getPendingEmailInvites(TODAY).length === 1, 'invitation stored as pending');
     quiet = false;
     res = await t.runEmailTriagePass(deps);
     const inviteMsg = sent.find(m => /invitation/.test(m.subj));
@@ -67,18 +69,42 @@ const ok = (c, n, g) => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { f
     await t.runEmailTriagePass(deps);
     ok(sent.length === 0, 'asked only once');
 
+    console.log('\nrepeats and Astra\'s own mail');
+    const inv = (title, start, key, date = PARTY) => storage.recordEmailInvite({ account: 'u', message_key: key, sender: 's', subject: 's', title, event_date: date, start_time: start, end_time: null, location: null });
+    inv('REMINDER: יום הולדת של דנה', '20:00', 'd1');
+    ok(storage.getPendingEmailInvites(TODAY).length === 0, 'a reminder of a known event is not asked again');
+    const same = (a, b, sa = null, sb = null) => storage.isSameInvite({ title: a, event_date: PARTY, start_time: sa }, { title: b, event_date: PARTY, start_time: sb });
+    ok(same('ELSC Happy Hour', 'Happy Hour - ELSC'), 'reordered title = same');
+    ok(!same('ELSC Special Seminar: Prof. Alice Example', 'ELSC Special Seminar: Prof. Bob Sample'), 'different speakers = different');
+    ok(!same('Lab meeting', 'Lab meeting', '10:00', '14:00'), 'different hour = different');
+    ok(t.isOwnAlert({ from: 'me@x.com', subject: '⚠️ Astra: WhatsApp channel is DOWN' }, ['me@x.com']) && t.isOwnAlert({ from: 'Me <ME@x.com>', subject: 'Astra: event invitation' }, ['me@x.com']), 'own alert recognised');
+    ok(!t.isOwnAlert({ from: 'other@x.com', subject: 'Astra: hi' }, ['me@x.com']) && !t.isOwnAlert({ from: 'me@x.com', subject: 'note to self' }, ['me@x.com']), 'other mail still triaged');
+    let gen = 0;
+    const before = deps.generate; deps.generate = async () => { gen++; return '[]'; }; deps.ownAddresses = ['me@x.com'];
+    const fetchBefore = deps.fetchUnread;
+    deps.fetchUnread = async () => [{ account: 'personal', status: 'ok', emails: [{ account: 'personal', messageKey: 'own', from: 'me@x.com', subject: 'Astra: urgent email', date: '', body: '' }] }];
+    await t.runEmailTriagePass(deps);
+    ok(gen === 0 && sent.length === 0, 'own alert: no model call, nothing sent');
+    deps.generate = before; deps.fetchUnread = fetchBefore;
+
     console.log('\nchat side');
     let l = await emailInviteTools.list_invites.execute();
     ok(l.count === 1 && l.invites[0].title === 'יום הולדת של דנה' && l.invites[0].start === '20:00', 'invites lists the asked one');
-    const id = l.invites[0].invite_id;
+    ok(l.invites[0].in_latest_question === true, 'marked as the latest question');
+    storage.recordEmailInvite({ account: 'u', message_key: 'later', sender: 's', subject: 's', title: 'סדנה אחרת', event_date: day(3), start_time: null, end_time: null, location: null });
+    await new Promise(r => setTimeout(r, 1100));
+    storage.markEmailInvitesAsked(storage.getPendingEmailInvites(TODAY).map(r => r.id));
+    l = await emailInviteTools.list_invites.execute();
+    ok(l.count === 2 && l.invites[0].title === 'סדנה אחרת' && l.invites[0].in_latest_question && !l.invites[1].in_latest_question, 'a plain yes covers only the newest question', l.invites);
+    const id = l.invites[1].invite_id;
     let d = await emailInviteTools.add_invite.execute({ invite_id: 999 });
     ok(d.status === 'error', 'unknown id refused');
     d = await emailInviteTools.decline_invite.execute({ invite_id: id });
     ok(d.status === 'success', 'decline');
     l = await emailInviteTools.list_invites.execute();
-    ok(l.count === 0, 'declined invitation no longer open');
+    ok(l.count === 1, 'declined invitation no longer open');
     storage.recordEmailInvite({ account: 'personal', message_key: 'old', sender: 'x', subject: 'y', title: 'עבר', event_date: '2020-01-01', start_time: null, end_time: null, location: null });
-    ok(storage.getPendingEmailInvites('2026-11-15').length === 0, 'past invitation expires instead of being asked');
+    ok(storage.getPendingEmailInvites(TODAY).length === 0, 'past invitation expires instead of being asked');
 
     console.log(`\n${pass} passed, ${fail} failed`);
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -79,6 +79,8 @@ export interface TriageDeps {
     recordInvite?: (row: any) => void;
     getPendingInvites?: (today: string) => any[];
     markInvitesAsked?: (ids: number[]) => void;
+    /** Addresses Astra sends her own alerts from (see isOwnAlert). */
+    ownAddresses?: string[];
 }
 
 const LIMIT_PER_ACCOUNT = 50;
@@ -99,10 +101,17 @@ event_soon: does this contain an event, meeting or deadline that the recipient i
 
 Both are false for: newsletters, marketing and sales (even "ends tonight"), promotions, social media notifications, automated receipts and shipping updates, one-time login codes, routine system notifications, mailing-list chatter, public events the recipient merely could attend, and anything dated beyond 48 hours or already past.
 
-invitation: is the recipient invited to attend a specific event with a known date, at any time in the future (not limited to 48 hours)? Yes for: a personal invitation, a meeting or calendar invite, a job interview, a party or ceremony, and a talk, seminar or event of their own university, department, lab or workplace. No for: commercial marketing and sales webinars, company newsletters, mass promotions, and events already past. Resolve relative dates ("מחר", "next Tuesday") from the current time and the email's received date. If there is no clear date, it is not an invitation.
+invitation: is the recipient invited to attend a specific event with a known date, at any time in the future (not limited to 48 hours)? Yes for: a personal invitation, a meeting or calendar invite, a job interview, a party or ceremony, and a talk, seminar or event of their own university, department, lab or workplace. No for: commercial marketing and sales webinars, company newsletters, mass promotions (including retreats, courses and workshops advertised to a mailing list), job or gig offers, application and submission deadlines, and events already past. Resolve relative dates ("מחר", "next Tuesday") from the current time and the email's received date. If there is no clear date, it is not an invitation.
 
 Output only a JSON array with one object per email, nothing else:
 {"id": <number>, "needs_action": <true|false>, "event_soon": <true|false>, "event_time": "<when, in Hebrew, or empty>", "summary": "<one short Hebrew sentence: what this is>", "proposed_action": "<one short Hebrew sentence: the concrete next step for the recipient; required whenever either flag is true, e.g. confirm attendance, add it to the calendar, reply by a given time. Empty only when both flags are false>", "invitation": null or {"title": "<short event title, in the email's language>", "date": "YYYY-MM-DD", "start": "HH:MM or empty if unknown/all day", "end": "HH:MM or empty", "location": "<place or link, or empty>"}}`;
+
+/** Astra's own alert emails land in the inbox she triages. Classifying them made a loop:
+ *  each alert produced another "urgent" mail or a repeat of the same invitation. */
+export function isOwnAlert(e: TriageEmail, ownAddresses: string[]): boolean {
+    const from = e.from.toLowerCase();
+    return /^[^\p{L}\p{N}]*Astra: /u.test(e.subject) && ownAddresses.some(a => a && from.includes(a.toLowerCase()));
+}
 
 export function shouldAlert(c: Classification): boolean {
     return c.needs_action === true || c.event_soon === true || c.unclassified === true;
@@ -281,8 +290,9 @@ export async function runEmailTriagePass(deps: TriageDeps): Promise<PassResult> 
             if (a.status === 'error') failure = `${a.account}: ${a.error || 'fetch failed'}`;
             if (a.status !== 'ok') continue;
             result.fetched += a.emails.length;
-            const known = deps.getTriagedKeys(a.account, a.emails.map(e => e.messageKey));
-            fresh.push(...a.emails.filter(e => !known.has(e.messageKey)));
+            const mail = a.emails.filter(e => !isOwnAlert(e, deps.ownAddresses || []));
+            const known = deps.getTriagedKeys(a.account, mail.map(e => e.messageKey));
+            fresh.push(...mail.filter(e => !known.has(e.messageKey)));
         }
         result.newEmails = fresh.length;
 

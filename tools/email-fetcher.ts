@@ -372,7 +372,7 @@ export async function summarizeEmails(emails: FetchedEmail[]): Promise<Map<Fetch
             systemInstruction: SUMMARY_SYSTEM_PROMPT,
             responseMimeType: 'application/json',
             temperature: 0,
-            maxOutputTokens: 256 + emails.length * 120,
+            maxOutputTokens: 512 + emails.length * 200, // Hebrew is token-heavy; a cut-off reply loses every summary
         });
         const items = JSON.parse(raw.slice(raw.indexOf('['), raw.lastIndexOf(']') + 1));
         for (const item of items) {
@@ -422,7 +422,6 @@ export const emailFetcherTools = {
             const results = await fetchUnreadEmails({ account: args.account, limitPerAccount: DIGEST_LIMIT_PER_ACCOUNT });
             const usable = results.filter(r => r.status === 'ok');
             const failed = results.filter(r => r.status === 'error');
-            const unconfigured = results.filter(r => r.status === 'not_configured');
             if (!usable.length && !failed.length) {
                 return {
                     status: 'not_configured',

@@ -254,8 +254,10 @@ export function logWeight(userId: string, weightKg: number, date?: string): void
     const d = date || todayStr();
     db.prepare('INSERT INTO nutrition_weight (user_id, date, weight_kg) VALUES (?, ?, ?) ON CONFLICT(user_id, date) DO UPDATE SET weight_kg = excluded.weight_kg')
         .run(userId, d, weightKg);
+    // The profile follows the newest weigh-in, so back-filling an old one doesn't change the targets.
+    const newest = db.prepare('SELECT weight_kg FROM nutrition_weight WHERE user_id = ? ORDER BY date DESC LIMIT 1').get(userId) as { weight_kg: number };
     db.prepare('UPDATE nutrition_profile SET weight_kg = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?')
-        .run(weightKg, userId);
+        .run(newest.weight_kg, userId);
 }
 
 export function getWeightTrend(userId: string, days: number = 30): { date: string; weight_kg: number }[] {

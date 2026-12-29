@@ -91,7 +91,7 @@ async function getAccountDigest(accountName: string): Promise<EmailDigestEntry> 
         await client.connect();
         clearTimeout(connectTimeout);
 
-        const lock = await client.getMailboxLock('INBOX');
+        const lock = await client.getMailboxLock('INBOX', { readOnly: true });
 
         try {
             // Get mailbox status

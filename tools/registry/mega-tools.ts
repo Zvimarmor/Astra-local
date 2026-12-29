@@ -15,7 +15,8 @@ import { transitTools } from '../transit';
 import { tripCostTools } from '../trip-cost';
 import { isGoogleTasksEnabled } from '../google-tasks';
 import { makeHouseholdTool } from '../household-tools';
-import { getSetting, setSetting } from '../storage';
+import { setSetting } from '../storage';
+import { checkWhatsAppHealth } from '../channel-health';
 import { makeNutritionTools, OWNER_NUTRITION_USER } from '../nutrition';
 
 // The owner's own calorie tracking: same module as the guest's, separate user id.
@@ -584,12 +585,15 @@ export const megaTools = {
         description:
             "Remember personal facts with user approval. Choose action: 'propose' (suggest a new fact to remember; " +
             "needs fact — this asks the user to confirm, it does NOT save yet), 'approve' (save the pending fact after the user says yes), " +
-            "or 'decline' (discard the pending fact after the user says no).",
+            "'decline' (discard the pending fact after the user says no), " +
+            "'list' (every saved fact: check it before saying you don't know something personal about the user), " +
+            "or 'forget' (needs fact_id from list).",
         parameters: {
             type: 'object',
             properties: {
-                action: { type: 'string', enum: ['propose', 'approve', 'decline'], description: 'Memory operation to perform' },
+                action: { type: 'string', enum: ['propose', 'approve', 'decline', 'list', 'forget'], description: 'Memory operation to perform' },
                 fact: { type: 'string', description: 'The fact/preference to remember (for propose)' },
+                fact_id: { type: 'number', description: 'Saved fact id (for forget)' },
             },
             required: ['action'],
         },
@@ -598,7 +602,9 @@ export const megaTools = {
                 case 'propose': return call(memoryTools as DomainMap, 'propose_new_fact', { proposed_fact: a.fact });
                 case 'approve': return call(memoryTools as DomainMap, 'approve_fact', { approved: true });
                 case 'decline': return call(memoryTools as DomainMap, 'approve_fact', { approved: false });
-                default: return badAction(a.action, ['propose', 'approve', 'decline']);
+                case 'list': return call(memoryTools as DomainMap, 'list_facts', {});
+                case 'forget': return call(memoryTools as DomainMap, 'forget_fact', { id: a.fact_id });
+                default: return badAction(a.action, ['propose', 'approve', 'decline', 'list', 'forget']);
             }
         },
     },
@@ -639,9 +645,14 @@ export const megaTools = {
                 case 'text_to_speech': return call(voiceTools as DomainMap, 'text_to_speech', { text: a.text });
                 case 'whatsapp_qr': {
                     // The scheduler owns the relink (services/scheduler.ts): this only asks
-                    // for one. It runs only while the watchdog has WhatsApp marked down.
-                    if (getSetting('watchdog.whatsapp.state', 'ok') !== 'down') {
-                        return { status: 'success', message: 'WhatsApp is connected — no QR is needed.' };
+                    // for one. Ask the gateway itself: the watchdog's stored state lags a new
+                    // logout by 15 minutes or more, and answered "connected" when it wasn't.
+                    const h = await checkWhatsAppHealth();
+                    if (h.probeError) return { status: 'error', error: `Could not check WhatsApp right now (${h.probeError}). Try again in a minute.` };
+                    if (h.linked) {
+                        return { status: 'success', message: h.connected
+                            ? 'WhatsApp is connected — no QR is needed.'
+                            : 'WhatsApp is still linked but reconnecting; a QR would not help. It usually comes back by itself.' };
                     }
                     setSetting('relink.requested_at', String(Date.now()));
                     return { status: 'success', message: 'A new WhatsApp login QR is on its way to Telegram (within about a minute). Scan it from Astra\'s phone: WhatsApp → Linked Devices → Link a Device.' };

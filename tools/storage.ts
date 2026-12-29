@@ -1,6 +1,4 @@
 import Database from 'better-sqlite3';
-import fs from 'fs';
-import path from 'path';
 import { config } from './config';
 
 const db = new Database(config.dbPath);
@@ -195,6 +193,13 @@ db.exec(`
     if (!cols.some(c => c.name === 'payload')) {
         db.exec('ALTER TABLE schedules ADD COLUMN payload TEXT');
     }
+}
+
+// Migration (2026-12-29): when a recurring template was created, so catch-up after a day
+// the Mac was off never generates a task for a date before the template existed.
+{
+    const cols = db.prepare('PRAGMA table_info(recurring_tasks)').all() as { name: string }[];
+    if (!cols.some(c => c.name === 'created_at')) db.exec('ALTER TABLE recurring_tasks ADD COLUMN created_at TEXT');
 }
 
 // Migration (2026-08-07): day-planning columns on tasks.
@@ -418,9 +423,11 @@ export function getRecentHistory(limit: number = 20): { role: 'user' | 'model'; 
 function getNextTaskId(): string {
     const stmt = db.prepare("SELECT id FROM tasks ORDER BY CAST(SUBSTR(id, 2) AS INTEGER) DESC LIMIT 1");
     const row = stmt.get() as { id: string } | undefined;
-    if (!row) return 'T1';
-    const num = parseInt(row.id.substring(1), 10);
-    return `T${num + 1}`;
+    const highestRow = row ? parseInt(row.id.substring(1), 10) || 0 : 0;
+    // Never reuse the id of a deleted task: "delete T392" in an old message must not hit a new one.
+    const next = Math.max(highestRow, parseInt(getSetting('tasks.last_id', '0'), 10) || 0) + 1;
+    setSetting('tasks.last_id', String(next));
+    return `T${next}`;
 }
 
 /** Today's date in the configured timezone, as YYYY-MM-DD. */
@@ -433,6 +440,19 @@ export function dateOffsetStr(days: number): string {
     const d = new Date();
     d.setDate(d.getDate() + days);
     return d.toLocaleDateString('sv-SE', { timeZone: config.timezone });
+}
+
+/** First day of the current month. Built from the local date: toISOString() is UTC and gave
+ *  the last day of the PREVIOUS month in Israel, so its spending leaked into this month. */
+export function monthStartStr(): string {
+    return `${todayStr().slice(0, 7)}-01`;
+}
+
+/** Start date of a 'week' (last 7 days, today included) / 'month' / 'year' window. */
+function periodStart(period: string): string {
+    if (period === 'year') return `${todayStr().slice(0, 4)}-01-01`;
+    if (period === 'week') return dateOffsetStr(-6);
+    return monthStartStr();
 }
 
 /**
@@ -618,19 +638,25 @@ export function getTask(taskId: string): TaskRow | null {
 }
 
 /**
- * Resolve a user-supplied "T3" / partial-title string to a real task id.
- * complete/delete each rolled their own version of this; update and snooze made
- * it four, so it's shared now. Pending-only, matching the previous behaviour.
+ * Pending tasks a user-supplied reference could mean: the exact id, else an exact title,
+ * else every title containing it. More than one = ambiguous, and callers must ask.
  */
+export function findPendingTasks(ref: string): { id: string; title: string }[] {
+    const search = String(ref || '').trim().toLowerCase();
+    if (!search) return [];
+    const pending = db.prepare("SELECT id, title FROM tasks WHERE status = 'Pending' ORDER BY CAST(SUBSTR(id, 2) AS INTEGER)")
+        .all() as { id: string; title: string }[];
+    const byId = pending.filter(t => t.id.toLowerCase() === search);
+    if (byId.length || /^t\d+$/.test(search)) return byId;
+    const exact = pending.filter(t => t.title.trim().toLowerCase() === search);
+    if (exact.length) return exact;
+    return pending.filter(t => t.title.toLowerCase().includes(search));
+}
+
+/** The one pending task a reference means, or null when there is none or more than one. */
 export function resolveTaskId(taskId: string): string | null {
-    const search = String(taskId || '').toLowerCase();
-    if (!search) return null;
-
-    const byId = db.prepare("SELECT id FROM tasks WHERE LOWER(id) = ? AND status = 'Pending'").get(search) as { id: string } | undefined;
-    if (byId) return byId.id;
-
-    const byTitle = db.prepare("SELECT id FROM tasks WHERE LOWER(title) LIKE ? AND status = 'Pending' ORDER BY CAST(SUBSTR(id, 2) AS INTEGER) LIMIT 1").get(`%${search}%`) as { id: string } | undefined;
-    return byTitle ? byTitle.id : null;
+    const hits = findPendingTasks(taskId);
+    return hits.length === 1 ? hits[0].id : null;
 }
 
 /** Patch any subset of a task's editable fields. Returns the resolved id. */
@@ -766,35 +792,22 @@ export function ensureDailyRollover(): { rolled: number; ran: boolean } {
     return { rolled, ran: true };
 }
 
+/** Complete exactly one task. A title that matches several completes nothing. */
 export function completeTask(taskId: string): boolean {
-    const search = taskId.toLowerCase();
-    const now = new Date().toISOString();
-
+    const id = resolveTaskId(taskId);
+    if (!id) return false;
     // `state` is kept in step with `status` so the lifecycle view never disagrees
     // with the coarse Pending/Completed flag every legacy reader still uses.
-    // Try exact ID match first
-    let stmt = db.prepare("UPDATE tasks SET status = 'Completed', state = 'done', completed_at = ? WHERE LOWER(id) = ? AND status = 'Pending'");
-    let info = stmt.run(now, search);
-    if (info.changes > 0) return true;
-
-    // Fallback: partial title match
-    stmt = db.prepare("UPDATE tasks SET status = 'Completed', state = 'done', completed_at = ? WHERE LOWER(title) LIKE ? AND status = 'Pending'");
-    info = stmt.run(now, `%${search}%`);
-    return info.changes > 0;
+    return db.prepare("UPDATE tasks SET status = 'Completed', state = 'done', completed_at = ? WHERE id = ?")
+        .run(new Date().toISOString(), id).changes > 0;
 }
 
+/** Delete exactly one task: a pending one by id or title, or a completed one by exact id. */
 export function deleteTask(taskId: string): boolean {
-    const search = taskId.toLowerCase();
-
-    // Try exact ID match first
-    let stmt = db.prepare("DELETE FROM tasks WHERE LOWER(id) = ?");
-    let info = stmt.run(search);
-    if (info.changes > 0) return true;
-
-    // Fallback: partial title match
-    stmt = db.prepare("DELETE FROM tasks WHERE LOWER(title) LIKE ?");
-    info = stmt.run(`%${search}%`);
-    return info.changes > 0;
+    const id = resolveTaskId(taskId);
+    if (id) return db.prepare('DELETE FROM tasks WHERE id = ?').run(id).changes > 0;
+    return db.prepare("DELETE FROM tasks WHERE LOWER(id) = ? AND status = 'Completed'")
+        .run(String(taskId || '').trim().toLowerCase()).changes > 0;
 }
 
 // ─── Google Tasks mirror bookkeeping (see tools/google-tasks.ts) ──────────────
@@ -840,13 +853,15 @@ export function getPendingTaskByGoogleId(googleTaskId: string): { id: string } |
 // ═══════════════════════════════════════════════════════════════════
 
 export function addHabit(name: string, frequency: string): void {
-    const stmt = db.prepare('INSERT OR REPLACE INTO habits (name, frequency) VALUES (?, ?)');
-    stmt.run(name, frequency);
+    // Upsert, not INSERT OR REPLACE: replacing gave the habit a new id and lost its streak.
+    const existing = db.prepare('SELECT id FROM habits WHERE LOWER(name) = LOWER(?)').get(name.trim()) as { id: number } | undefined;
+    if (existing) db.prepare('UPDATE habits SET frequency = ? WHERE id = ?').run(frequency, existing.id);
+    else db.prepare('INSERT INTO habits (name, frequency) VALUES (?, ?)').run(name.trim(), frequency);
 }
 
 export function logHabit(name: string): boolean {
     const today = todayStr();
-    const habit = db.prepare('SELECT id FROM habits WHERE name = ?').get(name) as { id: number } | undefined;
+    const habit = db.prepare('SELECT id FROM habits WHERE LOWER(name) = LOWER(?)').get(String(name || '').trim()) as { id: number } | undefined;
     if (!habit) return false;
 
     // Write both: `last_logged_date` keeps every existing reader working, and the
@@ -928,8 +943,8 @@ export function addProject(name: string, targetDate?: string | null, description
     return { id: Number(info.lastInsertRowid), name };
 }
 
-/** Resolve "3" / partial-name to a project id. Mirrors resolveTaskId's behaviour. */
-export function resolveProjectId(ref: string | number): number | null {
+/** Resolve "3" / partial-name to a project id. `unique`: refuse an ambiguous name (complete/delete). */
+export function resolveProjectId(ref: string | number, unique: boolean = false): number | null {
     if (typeof ref === 'number' && Number.isFinite(ref)) {
         const row = db.prepare('SELECT id FROM projects WHERE id = ?').get(ref) as { id: number } | undefined;
         return row ? row.id : null;
@@ -941,9 +956,12 @@ export function resolveProjectId(ref: string | number): number | null {
         const row = db.prepare('SELECT id FROM projects WHERE id = ?').get(Number(s)) as { id: number } | undefined;
         if (row) return row.id;
     }
-    const row = db.prepare("SELECT id FROM projects WHERE LOWER(name) LIKE ? ORDER BY (status = 'active') DESC, id DESC LIMIT 1")
-        .get(`%${s}%`) as { id: number } | undefined;
-    return row ? row.id : null;
+    const rows = (db.prepare("SELECT id, name FROM projects ORDER BY (status = 'active') DESC, id DESC").all() as { id: number; name: string }[]);
+    const exact = rows.find(r => r.name.trim().toLowerCase() === s);
+    if (exact) return exact.id;
+    const partial = rows.filter(r => r.name.toLowerCase().includes(s));
+    if (unique && partial.length > 1) return null;
+    return partial.length ? partial[0].id : null;
 }
 
 /**
@@ -975,7 +993,7 @@ export function getProjects(includeCompleted: boolean = false): ProjectRow[] {
 }
 
 export function completeProject(ref: string | number): boolean {
-    const id = resolveProjectId(ref);
+    const id = resolveProjectId(ref, true);
     if (id === null) return false;
     db.prepare("UPDATE projects SET status = 'completed', completed_at = ? WHERE id = ?").run(new Date().toISOString(), id);
     return true;
@@ -983,7 +1001,7 @@ export function completeProject(ref: string | number): boolean {
 
 /** Delete a project. Its tasks survive, orphaned back to "no project". */
 export function deleteProject(ref: string | number): boolean {
-    const id = resolveProjectId(ref);
+    const id = resolveProjectId(ref, true);
     if (id === null) return false;
     const tx = db.transaction(() => {
         db.prepare('UPDATE tasks SET project_id = NULL WHERE project_id = ?').run(id);
@@ -1021,16 +1039,7 @@ export function getExpenseSummary(period: string = 'week'): {
     total: number;
     summary: string;
 } {
-    const now = new Date();
-    let since: string;
-
-    if (period === 'month') {
-        const d = new Date(now.getFullYear(), now.getMonth(), 1);
-        since = d.toISOString().split('T')[0];
-    } else {
-        const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        since = d.toISOString().split('T')[0];
-    }
+    const since = periodStart(period);
 
     const stmt = db.prepare(`
         SELECT category, SUM(amount) as total, COUNT(*) as count
@@ -1084,12 +1093,12 @@ export function addPendingFact(fact: string): number {
 }
 
 /**
- * Get the most recent pending fact awaiting approval, or null.
+ * Get the most recent pending fact awaiting approval (from the last day), or null.
  */
 export function getActivePendingFact(): { id: number; proposed_fact: string } | null {
     try {
         const stmt = db.prepare(
-            "SELECT id, proposed_fact FROM pending_facts WHERE status = 'pending' ORDER BY id DESC LIMIT 1"
+            "SELECT id, proposed_fact FROM pending_facts WHERE status = 'pending' AND created_at > datetime('now', '-1 day') ORDER BY id DESC LIMIT 1"
         );
         const row = stmt.get() as { id: number; proposed_fact: string } | undefined;
         return row || null;
@@ -1117,21 +1126,17 @@ export function resolvePendingFact(id: number, approved: boolean): boolean {
 }
 
 /**
- * Append a fact to knowledge/learned_facts.md.
- * Uses fs.appendFileSync with the 'a' flag — strictly append-only.
- * Never reads, truncates, or modifies existing content.
+ * Facts the user approved. The approved rows ARE the memory: they used to be copied to
+ * knowledge/learned_facts.md, but the MCP server doesn't run from the repo, so the write
+ * failed after the row was already marked approved, and nothing ever read the file. That
+ * file is also tracked in a public repo, which is the wrong place for personal facts.
  */
-export function appendToLearnedFacts(fact: string): void {
-    try {
-        const filePath = path.join(process.cwd(), 'knowledge', 'learned_facts.md');
-        const date = new Date().toLocaleDateString('sv-SE', { timeZone: config.timezone });
-        const entry = `- ${fact} _(learned ${date})_\n`;
-        fs.appendFileSync(filePath, entry, { encoding: 'utf-8', flag: 'a' });
-        console.log(`[Memory] Appended fact to learned_facts.md: "${fact}"`);
-    } catch (err: any) {
-        console.error('[Memory] Failed to append fact:', err.message);
-        throw err;
-    }
+export function getApprovedFacts(): { id: number; fact: string; learned: string }[] {
+    return db.prepare("SELECT id, proposed_fact AS fact, substr(created_at, 1, 10) AS learned FROM pending_facts WHERE status = 'approved' ORDER BY id").all() as any[];
+}
+
+export function forgetFact(id: number): boolean {
+    return db.prepare("DELETE FROM pending_facts WHERE id = ? AND status = 'approved'").run(id).changes > 0;
 }
 
 // The whatsapp_media TABLE is intentionally kept (services/dashboard.ts still
@@ -1167,8 +1172,7 @@ export function checkBudgetAlerts(): {
     percent: number;
     alert: 'ok' | 'warning' | 'over';
 }[] {
-    const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+    const monthStart = monthStartStr();
 
     const budgets = getBudgets();
     return budgets.map(b => {
@@ -1198,9 +1202,9 @@ export function addRecurringTask(
     dayOfMonth?: number
 ): number {
     const stmt = db.prepare(
-        'INSERT INTO recurring_tasks (title, priority, frequency, day_of_week, day_of_month) VALUES (?, ?, ?, ?, ?)'
+        'INSERT INTO recurring_tasks (title, priority, frequency, day_of_week, day_of_month, created_at) VALUES (?, ?, ?, ?, ?, ?)'
     );
-    const info = stmt.run(title, priority, frequency, dayOfWeek ?? null, dayOfMonth ?? null);
+    const info = stmt.run(title, priority, frequency, dayOfWeek ?? null, dayOfMonth ?? null, todayStr());
     return info.lastInsertRowid as number;
 }
 
@@ -1218,37 +1222,49 @@ export function deactivateRecurringTask(id: number): boolean {
     return info.changes > 0;
 }
 
+/** How many days back a missed weekly/monthly task is still generated (Mac off that day). */
+const RECURRING_CATCH_UP_DAYS = 3;
+
+/** Is a template due on this YYYY-MM-DD? Day 29-31 falls on the last day of a shorter month. */
+export function isRecurringDueOn(t: { frequency: string; day_of_week: number | null; day_of_month: number | null }, date: string): boolean {
+    const [y, m, d] = date.split('-').map(Number);
+    if (t.frequency === 'daily') return true;
+    if (t.frequency === 'weekly' && t.day_of_week !== null) return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === t.day_of_week;
+    if (t.frequency === 'monthly' && t.day_of_month !== null) {
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        return d === Math.min(t.day_of_month, lastDay);
+    }
+    return false;
+}
+
 /**
- * Generate real tasks from recurring templates that are due today.
- * Returns the count of tasks generated.
+ * Generate real tasks from recurring templates that are due. Returns the count generated.
+ * Tasks are planned for today, so an unfinished one rolls forward; while it is still open
+ * no second copy is created.
  */
 export function generateDueRecurringTasks(): number {
-    const today = new Date().toLocaleDateString('sv-SE', { timeZone: config.timezone });
-    const dayOfWeek = new Date().getDay(); // 0=Sun, 6=Sat
-    const dayOfMonth = new Date().getDate();
-
-    const templates = getActiveRecurringTasks();
+    const today = todayStr();
+    const templates = db.prepare('SELECT * FROM recurring_tasks WHERE active = 1').all() as any[];
     let generated = 0;
 
     for (const t of templates) {
-        // Skip if already generated today
-        if (t.last_generated_date === today) continue;
-
-        let shouldGenerate = false;
-
-        if (t.frequency === 'daily') {
-            shouldGenerate = true;
-        } else if (t.frequency === 'weekly' && t.day_of_week !== null) {
-            shouldGenerate = dayOfWeek === t.day_of_week;
-        } else if (t.frequency === 'monthly' && t.day_of_month !== null) {
-            shouldGenerate = dayOfMonth === t.day_of_month;
+        const created = String(t.created_at || '').slice(0, 10);
+        const back = t.frequency === 'daily' ? 0 : RECURRING_CATCH_UP_DAYS;
+        let due = false;
+        for (let i = 0; i <= back && !due; i++) {
+            const day = dateOffsetStr(-i);
+            if (t.last_generated_date && t.last_generated_date >= day) break;
+            if (i > 0 && (!created || day < created)) break;
+            due = isRecurringDueOn(t, day);
         }
+        if (!due) continue;
 
-        if (shouldGenerate) {
-            addTask(t.title, t.priority);
-            db.prepare('UPDATE recurring_tasks SET last_generated_date = ? WHERE id = ?').run(today, t.id);
+        const open = db.prepare("SELECT 1 FROM tasks WHERE title = ? AND status = 'Pending'").get(t.title);
+        if (!open) {
+            addTask(t.title, t.priority, { plannedDate: today });
             generated++;
         }
+        db.prepare('UPDATE recurring_tasks SET last_generated_date = ? WHERE id = ?').run(today, t.id);
     }
 
     return generated;
@@ -1271,19 +1287,7 @@ export function getIncomeSummary(period: string = 'month'): {
     sources: { source: string; total: number; count: number }[];
     total: number;
 } {
-    const now = new Date();
-    let since: string;
-
-    if (period === 'year') {
-        since = `${now.getFullYear()}-01-01`;
-    } else if (period === 'week') {
-        const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        since = d.toISOString().split('T')[0];
-    } else {
-        // month (default)
-        const d = new Date(now.getFullYear(), now.getMonth(), 1);
-        since = d.toISOString().split('T')[0];
-    }
+    const since = periodStart(period);
 
     const stmt = db.prepare(`
         SELECT source, SUM(amount) as total, COUNT(*) as count
@@ -1308,18 +1312,7 @@ export function getFinancialOverview(period: string = 'month'): {
     expense_categories: { category: string; total: number }[];
     summary: string;
 } {
-    const now = new Date();
-    let since: string;
-
-    if (period === 'year') {
-        since = `${now.getFullYear()}-01-01`;
-    } else if (period === 'week') {
-        const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        since = d.toISOString().split('T')[0];
-    } else {
-        const d = new Date(now.getFullYear(), now.getMonth(), 1);
-        since = d.toISOString().split('T')[0];
-    }
+    const since = periodStart(period);
 
     const incomeRows = db.prepare(
         'SELECT source, SUM(amount) as total FROM income WHERE date >= ? GROUP BY source ORDER BY total DESC'
@@ -1498,15 +1491,30 @@ export interface EmailInvite {
     created_at: string; asked_at: string | null; decided_at: string | null;
 }
 
+/** Same event mailed twice ("REMINDER:", "TODAY:", a forward)? Same day, no conflicting
+ *  start time, and at least 3/4 of the shorter title's words in common. */
+export function isSameInvite(a: { title: string; event_date: string; start_time: string | null }, b: { title: string; event_date: string; start_time: string | null }): boolean {
+    if (a.event_date !== b.event_date) return false;
+    if (a.start_time && b.start_time && a.start_time !== b.start_time) return false;
+    const words = (s: string) => new Set(s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 1 || /\d/.test(w)));
+    const [x, y] = [words(a.title), words(b.title)].sort((p, q) => p.size - q.size);
+    if (!x.size) return false;
+    return [...x].filter(w => y.has(w)).length / x.size >= 0.75;
+}
+
+/** Stores a found invitation. A repeat of a known event is stored as 'duplicate' and never asked about. */
 export function recordEmailInvite(row: {
     account: string; message_key: string; sender: string; subject: string; title: string;
     event_date: string; start_time: string | null; end_time: string | null; location: string | null;
 }): void {
+    const sameDay = db.prepare("SELECT title, event_date, start_time FROM email_invites WHERE event_date = ? AND status <> 'duplicate'")
+        .all(row.event_date) as { title: string; event_date: string; start_time: string | null }[];
+    const status = sameDay.some(e => isSameInvite(e, row)) ? 'duplicate' : 'pending';
     db.prepare(
         `INSERT OR IGNORE INTO email_invites
-           (account, message_key, sender, subject, title, event_date, start_time, end_time, location)
-         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location)`
-    ).run(row);
+           (account, message_key, sender, subject, title, event_date, start_time, end_time, location, status)
+         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location, @status)`
+    ).run({ ...row, status });
 }
 
 /** Found but not yet asked about. Past events are expired rather than asked. */
@@ -1516,14 +1524,16 @@ export function getPendingEmailInvites(today: string): EmailInvite[] {
 }
 
 export function markEmailInvitesAsked(ids: number[]): void {
-    const stmt = db.prepare("UPDATE email_invites SET status = 'asked', asked_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'");
-    db.transaction(() => { for (const id of ids) stmt.run(id); })();
+    // One timestamp for the whole question, so its invitations can be told apart from older ones.
+    const at = new Date().toISOString();
+    const stmt = db.prepare("UPDATE email_invites SET status = 'asked', asked_at = ? WHERE id = ? AND status = 'pending'");
+    db.transaction(() => { for (const id of ids) stmt.run(at, id); })();
 }
 
 /** Invitations the user was asked about and hasn't answered yet, soonest first. */
 export function getOpenEmailInvites(today: string): EmailInvite[] {
     db.prepare("UPDATE email_invites SET status = 'expired' WHERE status IN ('pending','asked') AND event_date < ?").run(today);
-    return db.prepare("SELECT * FROM email_invites WHERE status = 'asked' ORDER BY asked_at DESC, event_date").all() as EmailInvite[];
+    return db.prepare("SELECT * FROM email_invites WHERE status = 'asked' ORDER BY datetime(asked_at) DESC, event_date, start_time").all() as EmailInvite[];
 }
 
 export function getEmailInvite(id: number): EmailInvite | undefined {

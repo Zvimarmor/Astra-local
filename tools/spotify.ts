@@ -222,7 +222,8 @@ export const spotifyTools = {
         },
         execute: async (args: any = {}) => {
             try {
-                const vol = Math.max(0, Math.min(100, Math.round(args.volume_percent)));
+                if (!Number.isFinite(Number(args.volume_percent))) return { status: 'error', error: 'volume_percent must be a number from 0 to 100.' };
+                const vol = Math.max(0, Math.min(100, Math.round(Number(args.volume_percent))));
                 const { id, warning } = await resolveDeviceId();
                 await api(`/me/player/volume?volume_percent=${vol}${id ? `&device_id=${encodeURIComponent(id)}` : ''}`, { method: 'PUT' });
                 return { status: 'success', message: `🔊 Volume set to ${vol}%.`, warning };

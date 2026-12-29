@@ -107,10 +107,10 @@ export async function replaceQr(messageId: number, dataUrl: string, caption: str
 }
 
 const QR_CAPTION = (n: number) =>
-    `🔗 Astra WhatsApp got logged out. Relink:\n` +
-    `On Astra's phone (the dedicated number): WhatsApp → Settings → Linked Devices → Link a Device, then scan.\n` +
-    `The code refreshes about every 20s; this image updates itself (#${n}).\n` +
-    `Meanwhile you can talk to Astra right here in Telegram.`;
+    `🔗 הוואטסאפ של אסטרה התנתק. כדי לחבר מחדש:\n` +
+    `בטלפון של אסטרה (המספר הייעודי): וואטסאפ ← הגדרות ← מכשירים מקושרים ← קישור מכשיר, ולסרוק.\n` +
+    `הקוד מתחלף כל 20 שניות בערך, והתמונה הזאת מתעדכנת לבד (מס' ${n}).\n` +
+    `בינתיים אפשר לדבר איתי כאן בטלגרם.`;
 
 // ─── The relink session ───────────────────────────────────────────────
 
@@ -132,7 +132,7 @@ export async function runRelinkSession(): Promise<RelinkOutcome> {
     if (!start.ok || !startRes.qrDataUrl) {
         const msg = String(startRes.message || start.error || 'no QR returned');
         if (/already linked/i.test(msg)) return 'already_linked';
-        await sendRelinkText(`⚠️ Couldn't get a WhatsApp login QR: ${msg.slice(0, 200)}\nWrite "שלחי QR" here to try again.`);
+        await sendRelinkText(`⚠️ לא הצלחתי לקבל קוד QR לוואטסאפ: ${msg.slice(0, 200)}\nכתוב לי כאן "שלחי QR" כדי לנסות שוב.`);
         return 'failed';
     }
 
@@ -147,7 +147,7 @@ export async function runRelinkSession(): Promise<RelinkOutcome> {
         const w = await gatewayCall('web.login.wait', { accountId: account, timeoutMs: WAIT_SLICE_MS, currentQrDataUrl: qr }, WAIT_SLICE_MS + 10_000);
         const r = w.result || {};
         if (r.connected) {
-            await sendRelinkText('✅ WhatsApp is linked again. Astra is back on WhatsApp.');
+            await sendRelinkText('✅ הוואטסאפ מחובר שוב. חזרתי לשם.');
             console.log('[Relink] linked');
             return 'linked';
         }
@@ -160,9 +160,9 @@ export async function runRelinkSession(): Promise<RelinkOutcome> {
         const msg = String(r.message || w.error || '');
         if (/still waiting/i.test(msg)) continue;
         // Expired, failed, or the login was reset: stop and say so.
-        await sendRelinkText(`⌛ The QR is no longer valid (${msg.slice(0, 120) || 'login ended'}). Write "שלחי QR" here for a new one.`);
+        await sendRelinkText(`⌛ הקוד כבר לא תקף (${msg.slice(0, 120) || 'החיבור הסתיים'}). כתוב לי כאן "שלחי QR" כדי לקבל חדש.`);
         return 'expired';
     }
-    await sendRelinkText('⌛ The QR expired without a scan. Write "שלחי QR" here for a new one.');
+    await sendRelinkText('⌛ הקוד פג בלי שנסרק. כתוב לי כאן "שלחי QR" כדי לקבל חדש.');
     return 'expired';
 }

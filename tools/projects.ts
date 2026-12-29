@@ -4,6 +4,7 @@ import {
     type ProjectRow,
 } from './storage';
 import { inferDuration } from './duration-heuristics';
+import { isRealDate } from './tasks';
 
 /**
  * Projects ("missions") — a named objective that owns tasks.
@@ -17,12 +18,11 @@ import { inferDuration } from './duration-heuristics';
  * through any other path, and there are several.
  */
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 function parseTargetDate(v: any): string | null {
     if (v === undefined || v === null || v === '') return null;
     const s = String(v).trim().toLowerCase();
-    if (ISO_DATE.test(s)) return s;
+    if (isRealDate(s)) return s;
     if (s === 'today') return todayStr();
     return null;
 }
@@ -57,6 +57,9 @@ export const projectTools = {
         execute: async (args: any) => {
             try {
                 const target = parseTargetDate(args.target_date);
+                if (args.target_date && !target) {
+                    return { status: "error", error: `Could not read target_date "${args.target_date}". Nothing was created. Use YYYY-MM-DD.` };
+                }
                 const p = addProject(args.name, target, args.description ?? null);
                 let message = `Project #${p.id} created: "${p.name}"`;
                 if (target) message += ` (target ${target})`;
@@ -167,8 +170,8 @@ export const projectTools = {
                     // every step "hard deadline" is what used to turn a breakdown
                     // into a wall of red the next morning.
                     const dateIn = it.planned_date ?? it.due_date;
-                    const planned = dateIn && ISO_DATE.test(String(dateIn)) ? String(dateIn) : null;
-                    const deadline = it.deadline && ISO_DATE.test(String(it.deadline)) ? String(it.deadline) : null;
+                    const planned = dateIn && isRealDate(String(dateIn)) ? String(dateIn) : null;
+                    const deadline = it.deadline && isRealDate(String(it.deadline)) ? String(it.deadline) : null;
                     const explicit = Number(it.estimated_minutes ?? it.estimate_minutes);
                     const guess = inferDuration(String(it.title));
                     const r = addTask(String(it.title), it.priority || 'medium', {
@@ -206,7 +209,7 @@ export const projectTools = {
                 const ok = completeProject(args.project);
                 return ok
                     ? { status: "success", message: "Project marked complete. 🎉" }
-                    : { status: "error", error: `No project matched "${args.project}".` };
+                    : { status: "error", error: `No single project matched "${args.project}". Call list and use the project id.` };
             } catch (err: any) {
                 console.error("[Projects] Error completing project:", err.message);
                 return { status: "error", error: err.message };
@@ -227,7 +230,7 @@ export const projectTools = {
                 const ok = deleteProject(args.project);
                 return ok
                     ? { status: "success", message: "Project deleted; its tasks were kept and unfiled." }
-                    : { status: "error", error: `No project matched "${args.project}".` };
+                    : { status: "error", error: `No single project matched "${args.project}". Call list and use the project id.` };
             } catch (err: any) {
                 console.error("[Projects] Error deleting project:", err.message);
                 return { status: "error", error: err.message };

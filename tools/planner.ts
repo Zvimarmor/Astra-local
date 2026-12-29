@@ -31,6 +31,9 @@ import { reconcileGoogleTasks } from './google-tasks';
 
 const TIMEZONE = config.timezone;
 
+/** Marks the events this tool wrote, so re-planning a day doesn't book a task twice. */
+const PLAN_EVENT_NOTE = 'Scheduled by Astra plan_day';
+
 /** Gap left between consecutive blocks. */
 const BREAK_MIN = 10;
 /** Ignore slivers of free time this short. */
@@ -142,7 +145,7 @@ function packTasks(slots: Slot[], ranked: SizedTask[], capacity: number): {
     return { blocks, deferred, overCapacity, usedMinutes: used };
 }
 
-async function fetchDayEvents(dateStr: string): Promise<{ busy: Busy[]; allDay: string[] }> {
+async function fetchDayEvents(dateStr: string): Promise<{ busy: Busy[]; allDay: string[]; taskIds: Set<string> }> {
     const calendar = getCalendarClient();
     const res = await calendar.events.list({
         calendarId: config.calendarId,
@@ -158,23 +161,29 @@ async function fetchDayEvents(dateStr: string): Promise<{ busy: Busy[]; allDay: 
 
     const busy: Busy[] = [];
     const allDay: string[] = [];
+    const taskIds = new Set<string>();
 
     for (const e of res.data.items || []) {
         const title = e.summary || '(untitled)';
         const isAllDay = Boolean(e.start?.date && !e.start?.dateTime);
 
         if (isAllDay) {
-            if (e.start?.date === dateStr) allDay.push(title);
+            if (e.start!.date! <= dateStr && (e.end?.date || '') > dateStr) allDay.push(title);
             continue;   // all-day items (holidays, birthdays) don't block hours
         }
         const s = e.start?.dateTime;
         const en = e.end?.dateTime;
         if (!s || !en) continue;
-        if (localDateOf(s) !== dateStr) continue;
+        // Clip events that cross midnight; a raw 00:30 end would read as "ends before it starts".
+        const from = localDateOf(s) < dateStr ? 0 : localMinutesOf(s);
+        const to = localDateOf(en) > dateStr ? 24 * 60 : localMinutesOf(en);
+        if (localDateOf(s) > dateStr || localDateOf(en) < dateStr || to <= from) continue;
 
-        busy.push({ start: localMinutesOf(s), end: localMinutesOf(en), title });
+        busy.push({ start: from, end: to, title });
+        const planned = title.match(/^(T\d+) /);
+        if (planned && e.description === PLAN_EVENT_NOTE) taskIds.add(planned[1]);
     }
-    return { busy: mergeBusy(busy), allDay };
+    return { busy: mergeBusy(busy), allDay, taskIds };
 }
 
 export const plannerTools = {
@@ -203,8 +212,11 @@ export const plannerTools = {
         execute: async (args: any = {}) => {
             try {
                 const date = /^\d{4}-\d{2}-\d{2}$/.test(String(args.date || '')) ? String(args.date) : todayStr();
-                const dayStart = parseHHMM(args.day_start, 9 * 60);
+                let dayStart = parseHHMM(args.day_start, 9 * 60);
                 const dayEnd = parseHHMM(args.day_end, 21 * 60);
+                if (date < todayStr()) return { status: 'error', error: `${date} has already passed.` };
+                // Planning today: never offer hours that are already gone.
+                if (date === todayStr()) dayStart = Math.max(dayStart, Math.ceil(localMinutesOf(new Date().toISOString()) / 5) * 5);
                 if (dayEnd - dayStart < MIN_USEFUL_SLOT_MIN) {
                     return { status: 'error', error: `day_end (${hhmm(dayEnd)}) must be at least ${MIN_USEFUL_SLOT_MIN} min after day_start (${hhmm(dayStart)}).` };
                 }
@@ -241,7 +253,7 @@ export const plannerTools = {
                     };
                 }
 
-                const { busy, allDay } = await fetchDayEvents(date);
+                const { busy, allDay, taskIds } = await fetchDayEvents(date);
                 const slots = freeSlots(dayStart, dayEnd, busy);
                 if (!slots.length) {
                     return {
@@ -252,7 +264,7 @@ export const plannerTools = {
 
                 const freeMinutes = slots.reduce((n, s) => n + (s.end - s.start), 0);
                 const capacity = usableCapacity(freeMinutes, factor);
-                const ranked = rankTasks(candidates, date);
+                const ranked = rankTasks(candidates.filter(t => !taskIds.has(t.id)), date);
                 const { blocks, deferred, overCapacity, usedMinutes } = packTasks(slots, ranked, capacity);
 
                 const lines: string[] = [`🗓 Plan for ${date}`];
@@ -308,7 +320,7 @@ export const plannerTools = {
                                 calendarId: config.calendarId,
                                 requestBody: {
                                     summary: `${b.task.id} ${b.task.title}`,
-                                    description: 'Scheduled by Astra plan_day',
+                                    description: PLAN_EVENT_NOTE,
                                     start: { dateTime: `${date}T${hhmm(b.start)}:00`, timeZone: TIMEZONE },
                                     end: { dateTime: `${date}T${hhmm(b.end)}:00`, timeZone: TIMEZONE },
                                     colorId: '3', // Grape — focused work block
