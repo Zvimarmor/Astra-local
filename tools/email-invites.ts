@@ -1,6 +1,7 @@
 import { getCalendarClient } from './google-auth';
 import { config } from './config';
 import * as storage from './storage';
+import { taskTools } from './tasks';
 
 /**
  * Chat side of email invitations (manage_email actions `invites`, `add_invite`,
@@ -33,7 +34,7 @@ function nextDate(date: string): string {
 
 function view(r: storage.EmailInvite) {
     return {
-        invite_id: r.id, title: r.title, date: r.event_date,
+        invite_id: r.id, kind: r.kind, title: r.title, date: r.event_date,
         start: r.start_time || 'all day', end: r.end_time || null, location: r.location,
         from: r.sender, subject: r.subject, status: r.status,
     };
@@ -51,7 +52,7 @@ export const emailInviteTools = {
                     count: open.length,
                     invites: open.map(r => ({ ...view(r), in_latest_question: r.asked_at === latest })),
                     note: open.length
-                        ? 'Invitations the user has not answered. A plain "yes" (also "yes to all") covers ONLY the ones with in_latest_question=true, numbered in this order. Older ones need the user to name them.'
+                        ? 'Invitations (kind=event → calendar) and email deadlines (kind=deadline → task) the user has not answered. A plain "yes" (also "yes to all") covers ONLY the ones with in_latest_question=true, numbered in this order. Older ones need the user to name them.'
                         : 'No open invitations.',
                 };
             } catch (err: any) {
@@ -67,8 +68,19 @@ export const emailInviteTools = {
                 const id = parseInt(String(a.invite_id ?? '').replace(/^#/, ''), 10);
                 const r = Number.isFinite(id) ? storage.getEmailInvite(id) : undefined;
                 if (!r) return { status: 'error', error: 'No invitation with that invite_id. Call action="invites" to see the open ones.' };
-                if (r.status === 'added') return { status: 'error', error: `"${r.title}" is already in the calendar.` };
+                if (r.status === 'added') return { status: 'error', error: `"${r.title}" is already added.` };
                 if (r.status === 'expired' || r.event_date < today()) return { status: 'error', error: `"${r.title}" has already passed.` };
+
+                // A deadline becomes a task with a hard deadline; an event goes to the calendar.
+                if (r.kind === 'deadline') {
+                    const t: any = await taskTools.add_task.execute({
+                        title: r.title, deadline: r.event_date,
+                        notes: `${r.start_time ? `עד ${r.start_time}. ` : ''}מתוך מייל מ-${r.sender || '?'}: ${r.subject || ''}`.slice(0, 500),
+                    });
+                    if (t.status !== 'success') return t;
+                    storage.setEmailInviteStatus(r.id, 'added');
+                    return { status: 'success', message: `Added the task "${r.title}" with deadline ${r.event_date}.`, task_id: t.taskId };
+                }
 
                 let start: any, end: any;
                 if (r.start_time) {

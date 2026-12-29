@@ -70,6 +70,13 @@ export const config = {
     googleMapsApiKey: (process.env.GOOGLE_MAPS_API_KEY || '').trim(),
     // Default trip origin when the user doesn't name one ("how do I get to X?").
     homeAddress: (process.env.HOME_ADDRESS || '').trim(),
+    // City for the briefing's weather and Shabbat times (default Jerusalem). City-level on
+    // purpose: these go to public services, so never put a home address here.
+    city: {
+        latitude: parseFloat(process.env.CITY_LATITUDE || '31.78'),
+        longitude: parseFloat(process.env.CITY_LONGITUDE || '35.22'),
+        geonameid: (process.env.CITY_GEONAMEID || '281184').trim(),
+    },
 
     // Driving fuel-cost estimates (tools/trip-cost.ts). The live price is scraped from
     // the local SearXNG (the same instance OpenClaw's web_search uses); these are only

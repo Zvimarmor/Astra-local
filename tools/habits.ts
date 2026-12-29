@@ -1,4 +1,4 @@
-import { addHabit, logHabit, getHabits } from './storage';
+import { addHabit, logHabit, getHabitsWithStreaks, deleteHabit } from './storage';
 
 /**
  * Habit Tracking Tools — Local SQLite
@@ -25,6 +25,21 @@ export const habitTools = {
                 return { status: "success", message: `Started tracking habit: ${args.name} (${args.frequency})` };
             } catch (err: any) {
                 console.error("[Habits] Error adding habit:", err.message);
+                return { status: "error", error: err.message };
+            }
+        }
+    },
+
+    delete_habit: {
+        name: "delete_habit",
+        description: "Stop tracking a habit and delete its history. Exact name only.",
+        parameters: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        execute: async (args: any) => {
+            try {
+                return deleteHabit(args.name)
+                    ? { status: "success", message: `Deleted habit: ${args.name}` }
+                    : { status: "error", error: `Habit '${args.name}' not found. Use the exact name from list.` };
+            } catch (err: any) {
                 return { status: "error", error: err.message };
             }
         }
@@ -61,8 +76,8 @@ export const habitTools = {
         parameters: { type: "object", properties: {} },
         execute: async () => {
             try {
-                const habits = getHabits();
-                return { habits, count: habits.length };
+                const habits = getHabitsWithStreaks().map(h => ({ name: h.name, frequency: h.frequency, done_today: h.done_today, streak: h.streak, last_done: h.last_logged_date }));
+                return { status: "success", habits, count: habits.length };
             } catch (err: any) {
                 console.error("[Habits] Error listing habits:", err.message);
                 return { status: "error", error: err.message };

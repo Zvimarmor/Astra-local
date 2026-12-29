@@ -62,7 +62,7 @@ const ok = (c, n, g) => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { f
     res = await t.runEmailTriagePass(deps);
     const inviteMsg = sent.find(m => /invitation/.test(m.subj));
     const alertMsg = sent.find(m => /urgent/.test(m.subj));
-    ok(inviteMsg && inviteMsg.text.includes('תרצה שנוסיף את האירוע הזה ליומן') && inviteMsg.text.includes('יום הולדת של דנה') && inviteMsg.text.includes('20:00'), 'invitation question sent with details', inviteMsg && inviteMsg.text);
+    ok(inviteMsg && inviteMsg.text.includes('להוסיף ליומן?') && inviteMsg.text.includes('יום הולדת של דנה') && inviteMsg.text.includes('20:00'), 'invitation question sent with details', inviteMsg && inviteMsg.text);
     ok(alertMsg && alertMsg.text.includes('מבחן הוזז') && !alertMsg.text.includes('יום הולדת'), 'urgent alert separate; invitation not repeated in it');
     ok(res.invites === 1, 'pass reports 1 invite');
     sent.length = 0;

@@ -156,6 +156,26 @@ db.exec(`
         UNIQUE (account, message_key)
     );
 
+    -- Timed reminders. remind_at is Israel wall-clock "YYYY-MM-DDTHH:MM"; status: pending|sent|cancelled|failed
+    CREATE TABLE IF NOT EXISTS reminders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL,
+        remind_at TEXT NOT NULL,
+        repeat TEXT NOT NULL DEFAULT 'none',
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        sent_at TEXT
+    );
+
+    -- "Time to leave" alerts, one per event+start time (services/departures.ts).
+    CREATE TABLE IF NOT EXISTS departures (
+        event_key TEXT PRIMARY KEY,
+        depart_at INTEGER,
+        text TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(date);
     CREATE INDEX IF NOT EXISTS idx_expenses_category ON expenses(category);
     CREATE INDEX IF NOT EXISTS idx_income_date ON income(date);
@@ -193,6 +213,20 @@ db.exec(`
     if (!cols.some(c => c.name === 'payload')) {
         db.exec('ALTER TABLE schedules ADD COLUMN payload TEXT');
     }
+}
+
+// The morning habits poll (tools/habit-poll.ts). Added once to existing databases; turning the
+// row off afterwards sticks. Not on Saturday: it falls inside Shabbat quiet hours.
+{
+    if (!db.prepare("SELECT 1 FROM schedules WHERE job = 'habit_poll'").get()) {
+        db.prepare("INSERT INTO schedules (job, hour, minute, days, enabled, catch_up) VALUES ('habit_poll', 8, 0, '0,1,2,3,4,5', 1, 1)").run();
+    }
+}
+
+// Migration (2026-12-29): an email can also carry a deadline, offered as a task (kind='deadline').
+{
+    const cols = db.prepare('PRAGMA table_info(email_invites)').all() as { name: string }[];
+    if (!cols.some(c => c.name === 'kind')) db.exec("ALTER TABLE email_invites ADD COLUMN kind TEXT NOT NULL DEFAULT 'event'");
 }
 
 // Migration (2026-12-29): when a recurring template was created, so catch-up after a day
@@ -898,12 +932,41 @@ export function getHabitStreak(habitId: number, frequency: string = 'daily'): nu
 
     const have = new Set(dates);
     // Anchor on today if logged, else yesterday (today may simply not have happened yet).
-    let cursor = have.has(todayStr()) ? 0 : (have.has(dateOffsetStr(-1)) ? -1 : null);
+    let cursor = have.has(todayStr()) ? 0 : (have.has(dateOffsetStr(-1)) ? -1 : have.has(dateOffsetStr(-2)) ? -1 : null);
     if (cursor === null) return 0;
 
     let streak = 0;
-    while (have.has(dateOffsetStr(cursor))) { streak++; cursor--; }
-    return streak;
+    for (; ; cursor--) {
+        const day = dateOffsetStr(cursor);
+        if (have.has(day)) streak++;
+        // No poll goes out on Shabbat, so an unticked Saturday doesn't break a streak.
+        else if (!(config.scheduler.quietShabbat && new Date(`${day}T12:00:00Z`).getUTCDay() === 6)) return streak;
+    }
+}
+
+/** Days each habit was done in the last `days` days, today included. */
+export function getHabitDays(days: number): { id: number; name: string; frequency: string; days: number }[] {
+    return db.prepare(
+        `SELECT h.id, h.name, h.frequency, COUNT(l.date) AS days
+         FROM habits h LEFT JOIN habit_logs l ON l.habit_id = h.id AND l.date >= ?
+         GROUP BY h.id ORDER BY h.id`
+    ).all(dateOffsetStr(-(days - 1))) as any[];
+}
+
+/** What today's poll should offer: daily habits, and weekly ones not yet done since Sunday. */
+export function getHabitsForPoll(): string[] {
+    const sinceSunday = new Date(`${todayStr()}T12:00:00Z`).getUTCDay() + 1;
+    return getHabitDays(sinceSunday).filter(h => h.frequency !== 'weekly' || h.days === 0).map(h => h.name);
+}
+
+export function deleteHabit(name: string): boolean {
+    const row = db.prepare('SELECT id FROM habits WHERE LOWER(name) = LOWER(?)').get(String(name || '').trim()) as { id: number } | undefined;
+    if (!row) return false;
+    db.transaction(() => {
+        db.prepare('DELETE FROM habit_logs WHERE habit_id = ?').run(row.id);
+        db.prepare('DELETE FROM habits WHERE id = ?').run(row.id);
+    })();
+    return true;
 }
 
 /** Habits with today's completion state and current streak — for reviews/briefings. */
@@ -1459,6 +1522,13 @@ export function getTriagedEmailKeys(account: string, keys: string[]): Set<string
     return known;
 }
 
+/** Mail the owner already got a message about: an urgent alert, or a stored invitation/deadline. */
+export function getToldEmailKeys(account: string, keys: string[]): Set<string> {
+    const alerted = db.prepare("SELECT 1 FROM email_triage WHERE account = ? AND message_key = ? AND alert_status <> 'none'");
+    const invited = db.prepare('SELECT 1 FROM email_invites WHERE account = ? AND message_key IN (?, ?)');
+    return new Set(keys.filter(k => alerted.get(account, k) || invited.get(account, k, `${k}#deadline`)));
+}
+
 export function recordEmailTriage(row: {
     account: string; message_key: string; sender: string; subject: string; received_at: string;
     needs_action: number; event_soon: number; summary: string | null; proposed_action: string | null;
@@ -1489,6 +1559,7 @@ export interface EmailInvite {
     title: string; event_date: string; start_time: string | null; end_time: string | null;
     location: string | null; status: string; calendar_event_id: string | null;
     created_at: string; asked_at: string | null; decided_at: string | null;
+    kind: 'event' | 'deadline';
 }
 
 /** Same event mailed twice ("REMINDER:", "TODAY:", a forward)? Same day, no conflicting
@@ -1506,21 +1577,23 @@ export function isSameInvite(a: { title: string; event_date: string; start_time:
 export function recordEmailInvite(row: {
     account: string; message_key: string; sender: string; subject: string; title: string;
     event_date: string; start_time: string | null; end_time: string | null; location: string | null;
+    kind?: 'event' | 'deadline';
 }): void {
-    const sameDay = db.prepare("SELECT title, event_date, start_time FROM email_invites WHERE event_date = ? AND status <> 'duplicate'")
-        .all(row.event_date) as { title: string; event_date: string; start_time: string | null }[];
+    const kind = row.kind || 'event';
+    const sameDay = db.prepare("SELECT title, event_date, start_time FROM email_invites WHERE event_date = ? AND kind = ? AND status <> 'duplicate'")
+        .all(row.event_date, kind) as { title: string; event_date: string; start_time: string | null }[];
     const status = sameDay.some(e => isSameInvite(e, row)) ? 'duplicate' : 'pending';
     db.prepare(
         `INSERT OR IGNORE INTO email_invites
-           (account, message_key, sender, subject, title, event_date, start_time, end_time, location, status)
-         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location, @status)`
-    ).run({ ...row, status });
+           (account, message_key, sender, subject, title, event_date, start_time, end_time, location, status, kind)
+         VALUES (@account, @message_key, @sender, @subject, @title, @event_date, @start_time, @end_time, @location, @status, @kind)`
+    ).run({ ...row, status, kind });
 }
 
 /** Found but not yet asked about. Past events are expired rather than asked. */
 export function getPendingEmailInvites(today: string): EmailInvite[] {
     db.prepare("UPDATE email_invites SET status = 'expired' WHERE status IN ('pending','asked') AND event_date < ?").run(today);
-    return db.prepare("SELECT * FROM email_invites WHERE status = 'pending' ORDER BY event_date, start_time").all() as EmailInvite[];
+    return db.prepare("SELECT * FROM email_invites WHERE status = 'pending' ORDER BY event_date, start_time, id").all() as EmailInvite[];
 }
 
 export function markEmailInvitesAsked(ids: number[]): void {
@@ -1533,7 +1606,7 @@ export function markEmailInvitesAsked(ids: number[]): void {
 /** Invitations the user was asked about and hasn't answered yet, soonest first. */
 export function getOpenEmailInvites(today: string): EmailInvite[] {
     db.prepare("UPDATE email_invites SET status = 'expired' WHERE status IN ('pending','asked') AND event_date < ?").run(today);
-    return db.prepare("SELECT * FROM email_invites WHERE status = 'asked' ORDER BY datetime(asked_at) DESC, event_date, start_time").all() as EmailInvite[];
+    return db.prepare("SELECT * FROM email_invites WHERE status = 'asked' ORDER BY datetime(asked_at) DESC, event_date, start_time, id").all() as EmailInvite[];
 }
 
 export function getEmailInvite(id: number): EmailInvite | undefined {
@@ -1543,6 +1616,60 @@ export function getEmailInvite(id: number): EmailInvite | undefined {
 export function setEmailInviteStatus(id: number, status: 'added' | 'declined', calendarEventId?: string): void {
     db.prepare('UPDATE email_invites SET status = ?, calendar_event_id = COALESCE(?, calendar_event_id), decided_at = CURRENT_TIMESTAMP WHERE id = ?')
         .run(status, calendarEventId || null, id);
+}
+
+// ─── Timed reminders (tools/reminders.ts sets them, the scheduler sends them) ──
+
+export interface Reminder { id: number; text: string; remind_at: string; repeat: 'none' | 'daily' | 'weekly' }
+
+export function addReminder(text: string, remindAt: string, repeat: string = 'none'): number {
+    return Number(db.prepare('INSERT INTO reminders (text, remind_at, repeat) VALUES (?, ?, ?)').run(text, remindAt, repeat).lastInsertRowid);
+}
+
+/** Pending reminders, soonest first; with `until` (wall-clock), only those already due. */
+export function getPendingReminders(until?: string): Reminder[] {
+    return db.prepare("SELECT id, text, remind_at, repeat FROM reminders WHERE status = 'pending' AND remind_at <= ? ORDER BY remind_at, id")
+        .all(until || '9999') as Reminder[];
+}
+
+export function cancelReminder(id: number): boolean {
+    return db.prepare("UPDATE reminders SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id).changes > 0;
+}
+
+/** Close a due reminder, or move a repeating one to its next time after `now` (wall-clock). */
+export function finishReminder(r: Reminder, now: string, delivered: boolean): void {
+    if (r.repeat === 'none') {
+        db.prepare('UPDATE reminders SET status = ?, sent_at = CURRENT_TIMESTAMP WHERE id = ?').run(delivered ? 'sent' : 'failed', r.id);
+        return;
+    }
+    const step = r.repeat === 'weekly' ? 7 : 1;
+    let next = r.remind_at;
+    while (next <= now) {
+        const [y, m, d] = next.slice(0, 10).split('-').map(Number);
+        next = new Date(Date.UTC(y, m - 1, d + step)).toISOString().slice(0, 10) + next.slice(10);
+    }
+    db.prepare("UPDATE reminders SET remind_at = ?, sent_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'").run(next, r.id);
+}
+
+// ─── "Time to leave" alerts (services/departures.ts) ─────────────────────────
+
+export interface Departure { event_key: string; depart_at: number | null; text: string | null; status: string }
+
+export function getDeparture(key: string): Departure | undefined {
+    return db.prepare('SELECT * FROM departures WHERE event_key = ?').get(key) as Departure | undefined;
+}
+
+export function saveDeparture(d: Departure): void {
+    db.prepare(
+        `INSERT INTO departures (event_key, depart_at, text, status) VALUES (@event_key, @depart_at, @text, @status)
+         ON CONFLICT(event_key) DO UPDATE SET depart_at = excluded.depart_at, text = excluded.text, status = excluded.status`
+    ).run(d);
+}
+
+/** Tasks completed in the last `days` days (for the weekly recap). */
+export function countCompletedSince(days: number): number {
+    const since = new Date(Date.now() - days * 86400000).toISOString();
+    return (db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'Completed' AND completed_at >= ?").get(since) as { c: number }).c;
 }
 
 // ─── Unauthorized-sender redirect notices ────────────────────────────────────
