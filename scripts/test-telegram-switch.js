@@ -17,7 +17,10 @@ let pass = 0, fail = 0; const ok = (c, n) => { c ? pass++ : fail++; log(`  ${c ?
     ok(hook(m('/on')).text.startsWith('🟢') && through(hook(m('לקנות חלב'))), '/on');
     ok(through(W.decide(m('x'), T + 50 * 60000)) && through(W.decide(m('x'), T + 100 * 60000)), 'stays on while he keeps writing');
     ok(silent(W.decide(m('x'), T + 161 * 60000)), 'and goes quiet after an hour');
-    hook(m('/on')); ok(hook(m('/off@Astra_beta_bot')).text.startsWith('🌙') && silent(hook(m('x'))), '/off');
+    s.setSetting('telegram.awake_until', '0');
+    const I = W.ignoresTelegramMessage;
+    ok(I({ text: 'לקנות חלב' }) && I({ voice: {} }) && I({ caption: 'תמונה' }) && !I({ text: 'אסטרה, מה השעה?' }) && !I({ text: '/off' }) && !I({ text: 'כן', reply_to_message: { from: { first_name: 'Astra' } } }), 'no typing cue exactly when a message is ignored');
+    hook(m('/on')); ok(!I({ text: 'x' }), 'typing shows while she is on'); ok(hook(m('/off@Astra_beta_bot')).text.startsWith('🌙') && silent(hook(m('x'))), '/off');
     s.setSetting('watchdog.whatsapp.state', 'down'); ok(through(hook(m('שלחי QR'))) && hook(m('/off')).text.includes('זמינה כאן'), 'always on while WhatsApp is down');
     s.setSetting('watchdog.whatsapp.state', 'ok'); s.setSetting('watchdog.whatsapp.fail_streak', '1'); ok(through(hook(m('x'))), 'also before the outage is announced');
     s.setSetting('watchdog.whatsapp.fail_streak', '0'); ok(silent(hook(m('x'))), 'quiet again once it is back');

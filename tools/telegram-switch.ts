@@ -66,3 +66,14 @@ export function decide(m: SwitchMessage, now = Date.now()): { handled: true; tex
         return undefined;
     }
 }
+
+/**
+ * Will this raw Telegram message be ignored? For the typing cue, which OpenClaw sends before the
+ * hook runs (scripts/patch-telegram-typing.js). /on and /off are answered, so they are not ignored.
+ */
+export function ignoresTelegramMessage(msg: any): boolean {
+    const content = String(msg?.text ?? msg?.caption ?? '');
+    if (/^\s*\//.test(content)) return false;
+    const r = decide({ channel: 'telegram', content, replyToSender: msg?.reply_to_message?.from?.first_name });
+    return r?.handled === true && !r.text;
+}
