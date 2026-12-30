@@ -1,0 +1,7 @@
+{
+  "id": "astra-telegram-switch",
+  "name": "Astra Telegram switch",
+  "description": "On Telegram, Astra answers only when switched on or addressed",
+  "activation": { "onStartup": true },
+  "configSchema": { "type": "object", "additionalProperties": false }
+}
