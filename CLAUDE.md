@@ -126,6 +126,15 @@ slipping tasks → calendar (Sunday 09:00), mailing lists (every 4 weeks). `npm 
 - Urgent mail goes out at once, with its "add it?" question and an offer to draft a reply. Events and deadlines that
   aren't urgent (`email_invites.urgent = 0`) wait for the mail update, as a poll (kind `invite`).
 
+**Telegram is silent unless wanted (2026-12-30).** `openclaw-plugin/astra-telegram-switch` is a linked OpenClaw
+plugin (`openclaw plugins install --link <absolute path>`, not a patch, so OpenClaw updates keep it). Its
+`before_dispatch` hook calls `dist/telegram-switch.js`, which drops an owner message before any model or
+transcription unless: the switch is on (`/on`, until `/off` or an idle hour), it starts with "אסטרה", is a slash
+command, replies to Astra, or WhatsApp is down. It fails open. "Telegram doesn't answer" is therefore normal: try
+`/on` first. State: `settings` key `telegram.awake_until`. Same import rules as `habit-poll.ts`; restart the gateway
+after changing it. `npm run test:telegram-switch`. OpenClaw's early "typing…" cue is hard-coded, so hiding it for
+ignored messages is a patch to OpenClaw itself: re-run `npm run patch:telegram` after an OpenClaw update.
+
 ### State & config
 
 - **The MCP server's cwd is `~/.openclaw`, not this repo.** Build paths from `config.projectRoot`, never `process.cwd()`: saved facts were lost this way until 2026-12-29. They now live only in `pending_facts` (`status='approved'`), read with `manage_memory` `list`. Its stdout is the MCP protocol, so `mcp-server.ts` imports `stdio-guard.ts` first.
